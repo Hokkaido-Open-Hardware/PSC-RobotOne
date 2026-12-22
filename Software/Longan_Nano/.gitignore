@@ -1,0 +1,42 @@
+# Rust / Cargo
+**/target/
+**/*.rs.bk
+
+# Build directories
+**/build/
+**/out/
+
+# Firmware binaries
+*.elf
+*.bin
+*.hex
+*.uf2
+
+# Object files
+*.o
+*.a
+*.d
+
+# Linker and disassembly
+*.map
+*.lst
+*.dump
+*.disasm
+
+# Debug and logs
+*.log
+*.gdb_history
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# PlatformIO
+.pio/
