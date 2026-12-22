@@ -1,0 +1,14 @@
+[package]
+name = "shell"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "shell"
+test = false
+bench = false
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
