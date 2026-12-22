@@ -1,0 +1,14 @@
+[package]
+name = "i2c_test"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "i2c_test"
+test = false
+bench = false
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
