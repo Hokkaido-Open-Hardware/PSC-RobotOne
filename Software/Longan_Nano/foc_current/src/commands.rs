@@ -1,0 +1,191 @@
+//! コマンドの引数解析と実行。ハードウェアへのアクセスは Board に集約する。
+
+use crate::{Board, UartStats, adc_stats::AdcReport, foc::Motor};
+use core::fmt::{self, Write};
+
+const HELP: &str = "\
+help                        List commands\r\n\
+info                        Show board, UART settings and errors\r\n\
+led [on|off|toggle]          Read or change red LED (PC13)\r\n\
+uptime                      Show elapsed seconds\r\n\
+adc_read                    Latest PA0/3/4 raw and volts, delta and mA if calibrated\r\n\
+adc_stat                    PWM ADC count, min, max and average (raw)\r\n\
+adc_sync_test               TIMER3 CH3 -> ADC0 -> DMA0, EN and phases low\r\n\
+adc_en_test                 Read CS1/CS2/CS3 with EN high, PWM low (idle only)\r\n\
+pwm_init [pairs 1..32]      Configure PWM, disabled (default 7)\r\n\
+current_config <U> <V> <W> <trip_mA>   Signed mV/A, trip 1..10000 mA\r\n\
+current_zero                EN high, PWM low, settle 5 ms then measure offsets\r\n\
+current_test [delta_pct]    Pulse U/V/W, 0.1..10.0%, default 0.5%, 2 ms each\r\n\
+foc_start <rpm> [amp_pct]   Open loop 1..300 rpm, amp 0..50%, default 2%, rpm*pairs <= 3000\r\n\
+foc_amp <amp_pct>           Open loop only, ramp to 0..50% in 250 ms\r\n\
+current_pi <kp> <ki>        bp/A, bp/(A*s)\r\n\
+foc_limit <1..10>           Current PI voltage limit (% bus)\r\n\
+foc_dir <-1|1> | foc_offset <0..35999 cdeg>\r\n\
+foc_align <mA>              Rotate one electrical turn\r\n\
+foc_current <Iq_mA>         Id=0, signed Iq, 0 stops\r\n\
+pwm_info | foc_info | foc_stop | Ctrl+C\r\n\
+reboot                      Reset the MCU\r\n";
+
+pub enum Action {
+    Prompt,
+    Info,
+    Adc(AdcReport),
+    Reboot,
+}
+
+pub(super) fn run(
+    line: &str,
+    board: &mut impl Board,
+    motor: &mut Motor,
+    uart: &UartStats,
+    out: &mut impl Write,
+) -> Result<Action, fmt::Error> {
+    // 最長の current_config は 5 語。余分な引数を見落とさないよう 6 語まで残す。
+    let mut words = [""; 6];
+    let mut count = 0;
+    for word in line.split_ascii_whitespace().take(words.len()) {
+        words[count] = word;
+        count += 1;
+    }
+
+    match &words[..count] {
+        [] => {}
+        ["help"] => out.write_str(HELP)?,
+        ["foc_info" | "pwm_info"] => return Ok(Action::Info),
+        ["info"] => {
+            out.write_str(
+                "Longan Nano / GD32VF103CBT6 / RV32IMAC / 108 MHz\r\n\
+             USART0 115200 8N1 / TX PA9 / RX PA10\r\n\
+             ADC0 12-bit / PA0 PA3 PA4 / 13.5 MHz\r\n",
+            )?;
+            uart.report(out)?;
+        }
+        ["led", args @ ..] => led(args, board, out)?,
+        ["uptime"] => write!(out, "uptime: {} s\r\n", board.uptime_seconds())?,
+        ["adc_read"] => match motor.adc_read(board) {
+            Ok(report) => return Ok(Action::Adc(report)),
+            Err(reason) => write!(out, "error: {reason}\r\n")?,
+        },
+        ["adc_stat"] => return Ok(Action::Adc(motor.adc_stat())),
+        ["adc_sync_test"] => motor.adc_sync_test(board, out)?,
+        ["adc_en_test"] => match motor.adc_en_test(board) {
+            Ok(sample) => print_sample(out, ["CS1", " CS2", " CS3"], sample)?,
+            Err(reason) => write!(out, "error: {reason}\r\n")?,
+        },
+        ["reboot"] => {
+            motor.stop(board);
+            out.write_str("rebooting...\r\n")?;
+            return Ok(Action::Reboot);
+        }
+        [
+            "help" | "info" | "uptime" | "reboot" | "adc_read" | "adc_stat" | "adc_en_test"
+            | "adc_sync_test",
+            ..,
+        ] => {
+            out.write_str("error: expected no arguments\r\n")?;
+        }
+        args => match parse(args) {
+            Some(cmd) => motor.execute(cmd, board, out)?,
+            None if matches!(args, ["current_test", ..]) => {
+                out.write_str("error: current_test [delta_pct 0.1..10.0, default 0.5]\r\n")?;
+            }
+            None if matches!(
+                args,
+                ["foc_current" | "foc_stop" | "foc_start" | "foc_amp", ..]
+            ) =>
+            {
+                motor.stop(board);
+                if matches!(args, ["foc_start" | "foc_amp", ..]) {
+                    out.write_str("error: rpm 1..300, amplitude 0..50%, outputs disabled\r\n")?;
+                } else {
+                    out.write_str("error: invalid motor command, outputs disabled\r\n")?;
+                }
+            }
+            None => out.write_str("error: unknown command or invalid arguments (try help)\r\n")?,
+        },
+    }
+    Ok(Action::Prompt)
+}
+
+pub(super) fn print_sample(
+    out: &mut impl Write,
+    labels: [&str; 3],
+    sample: [u16; 3],
+) -> fmt::Result {
+    const VREF_MV: u32 = 3300;
+    for (pin, raw) in labels.into_iter().zip(sample) {
+        let mv = (u32::from(raw) * VREF_MV + 2047) / 4095;
+        write!(out, "{pin}={raw}({}.{:03}V)", mv / 1000, mv % 1000)?;
+    }
+    out.write_str("\r\n")
+}
+
+fn led(args: &[&str], board: &mut impl Board, out: &mut impl Write) -> fmt::Result {
+    match args {
+        [] => {}
+        ["on"] => board.set_led(true),
+        ["off"] => board.set_led(false),
+        ["toggle"] => board.set_led(!board.led()),
+        _ => return out.write_str("usage: led [on|off|toggle]\r\n"),
+    }
+    out.write_str(if board.led() {
+        "led: on\r\n"
+    } else {
+        "led: off\r\n"
+    })
+}
+
+pub enum Command {
+    Init(i32),
+    Config([i32; 3], i32),
+    Zero,
+    Test(u32), // 選択相と他相の差、0.1 ポイント単位
+    Start(u32, i32),
+    Amp(i32),
+    Gains(i32, i32),
+    Limit(i32),
+    Direction(i32),
+    Offset(i32),
+    Align(i32),
+    Current(i32),
+    Stop,
+}
+
+// 通電条件は丸めず検証。小数部は 1 桁のみ受け付ける。
+fn test_delta(text: &str) -> Option<u32> {
+    let (whole, digit) = text.split_once('.').unwrap_or((text, "0"));
+    if !whole.bytes().all(|b| b.is_ascii_digit()) || digit.len() != 1 {
+        return None;
+    }
+    let tenths = u32::from(whole.parse::<u8>().ok()?) * 10 + digit.parse::<u32>().ok()?;
+    (1..=100).contains(&tenths).then_some(tenths)
+}
+
+fn parse(args: &[&str]) -> Option<Command> {
+    use Command::*;
+    let number = |s: &str, range: core::ops::RangeInclusive<i32>| {
+        s.parse::<i32>().ok().filter(|n| range.contains(n))
+    };
+    let gain = |s: &str| number(s, -10000..=10000).filter(|&n| n != 0);
+    Some(match args {
+        ["pwm_init"] => Init(7),
+        ["pwm_init", n] => Init(number(n, 1..=32)?),
+        ["current_config", u, v, w, trip] => {
+            Config([gain(u)?, gain(v)?, gain(w)?], number(trip, 1..=10000)?)
+        }
+        ["current_zero"] => Zero,
+        ["current_test"] => Test(5),
+        ["current_test", delta] => Test(test_delta(delta)?),
+        ["foc_start", rpm] => Start(number(rpm, 1..=300)? as u32, 2),
+        ["foc_start", rpm, amp] => Start(number(rpm, 1..=300)? as u32, number(amp, 0..=50)?),
+        ["foc_amp", amp] => Amp(number(amp, 0..=50)?),
+        ["current_pi", kp, ki] => Gains(number(kp, 1..=10000)?, number(ki, 0..=1000000)?),
+        ["foc_limit", n] => Limit(number(n, 1..=10)? * 100),
+        ["foc_dir", n] => Direction(number(n, -1..=1).filter(|&n| n != 0)?),
+        ["foc_offset", n] => Offset(number(n, 0..=35999)?),
+        ["foc_align", n] => Align(number(n, 1..=10000)?),
+        ["foc_current", n] => Current(number(n, -10000..=10000)?),
+        ["foc_stop"] => Stop,
+        _ => return None,
+    })
+}
