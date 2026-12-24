@@ -1,0 +1,14 @@
+[package]
+name = "foc_basic"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "foc_basic"
+test = false
+bench = false
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
