@@ -1,12 +1,12 @@
 //! 電圧を固定し、各相への正方向の通電と CS1～3 の応答を対応付ける。
-use super::{Board, Fault, Mode, Motor, PERIOD, SECOND, Stage};
+use super::{Board, Fault, Mode, Motor, SECOND, Stage};
 use crate::PERIOD as PWM_PERIOD;
 use core::fmt::{self, Write};
 
 const PULSE: u64 = SECOND * 2 / 1000;
 const REST: u64 = SECOND / 20;
 const PHASES: [&str; 3] = ["U", "V", "W"];
-const SCANS: usize = PULSE.div_ceil(PERIOD) as usize;
+const SCANS: usize = PULSE.div_ceil(crate::Timing::Khz20.sample_step()) as usize;
 
 // 通電中は同期測定済みの 3ch を保存するだけ。集計と整形は遮断後に行う。
 #[derive(Default)]
@@ -45,27 +45,93 @@ impl CurrentTest {
         core::array::from_fn(|i| i32::from(raw[i]) - self.zero[i])
     }
 
+    // 5 回または 8 回の算術平均。符号と閾値を判定するまで 0.001 count 単位で保持。
+    fn mean_delta(&self, pulse: &Pulse) -> [i32; 3] {
+        core::array::from_fn(|i| {
+            let sum: i32 = pulse
+                .samples()
+                .iter()
+                .map(|x| i32::from(x[i]) - self.zero[i])
+                .sum();
+            sum * 1000 / pulse.count as i32
+        })
+    }
+
+    // 小電流では同じセンサーの U/V/W 応答を比較する。感度の絶対値には依存しない。
+    // 正負が入れ替わる 1 相と戻り 2 相を、3 count かつ平均差の標準誤差の 3 倍以上で分離。
+    fn identify_small(&mut self) -> bool {
+        let means = self.pulses.each_ref().map(|p| self.mean_delta(p));
+        let mut mapping = [0; 3];
+        for ch in [0, 1, 2] {
+            let variance = core::array::from_fn::<_, 3, _>(|p| {
+                let samples = self.pulses[p].samples();
+                let n = samples.len() as i64;
+                let sum_sq: i64 = samples
+                    .iter()
+                    .map(|x| {
+                        let diff = i64::from(self.delta(x)[ch] * 1000 - means[p][ch]);
+                        diff * diff
+                    })
+                    .sum();
+                sum_sq / (n * (n - 1))
+            });
+            let Some(selected) = (0..3).find(|&p| {
+                let peak = means[p][ch];
+                let returns = means[(p + 1) % 3][ch].abs() + means[(p + 2) % 3][ch].abs();
+                peak.abs() * 2 > returns
+                    && (0..3).all(|q| {
+                        if p == q {
+                            return true;
+                        }
+                        let other = means[q][ch];
+                        let gap = i64::from(peak - other);
+                        other.signum() == -peak.signum()
+                            && gap.abs() >= 3000
+                            && gap * gap >= 9 * (variance[p] + variance[q])
+                    })
+            }) else {
+                return false;
+            };
+            if mapping[selected] != 0 {
+                return false;
+            }
+            mapping[selected] = (ch as i32 + 1) * means[selected][ch].signum();
+        }
+        self.mapping = mapping;
+        true
+    }
+
     // 対称な巻線で静止していれば、選択相と他の 2 相はおよそ 2 : -1 : -1。
-    // ゲインの絶対値で感度差を補正し、極性は ADC の差分から独立に決める。
-    fn identify(&mut self, ma: [i32; 3]) -> Result<(), Fault> {
-        let last = self.pulses[self.phase]
-            .samples()
-            .last()
-            .ok_or(Fault::TestSignal)?;
-        let delta = self.delta(last);
-        let amps = ma.map(i32::abs);
-        let ch = (0..3).max_by_key(|&i| amps[i]).unwrap();
-        let peak = amps[ch];
-        if delta[ch].abs() < 6 || peak == 0 {
+    // 感度差を補正し、極性は ADC の差分から独立に決める。弱い応答は判定保留。
+    fn identify(&mut self, gain: [i32; 3]) -> Result<bool, Fault> {
+        let pulse = &self.pulses[self.phase];
+        if pulse.count == 0 {
             return Err(Fault::TestSignal);
         }
+        let delta = self.mean_delta(pulse);
+        let amps: [i64; 3] =
+            core::array::from_fn(|i| i64::from(delta[i].abs()) * 10000 / i64::from(gain[i].abs()));
+        let ch = (0..3).max_by_key(|&i| amps[i]).unwrap();
+        let peak = amps[ch];
+        if delta[ch].abs() < 6000 {
+            return Ok(false);
+        }
         for i in 0..3 {
-            if i != ch && (delta[i].abs() < 2 || amps[i] * 4 < peak || amps[i] * 3 > peak * 2) {
+            if i != ch && (delta[i].abs() < 2000 || amps[i] * 4 < peak || amps[i] * 3 > peak * 2) {
+                return Err(Fault::TestSignal);
+            }
+            // 単発のスパイクだけでは配線を確定しない。
+            let agreeing = pulse
+                .samples()
+                .iter()
+                .filter(|x| (i32::from(x[i]) - self.zero[i]).signum() == delta[i].signum())
+                .count();
+            if agreeing * 2 <= pulse.count {
                 return Err(Fault::TestSignal);
             }
         }
         for p in 0..self.phase {
-            let other = self.delta(self.pulses[p].samples().last().ok_or(Fault::TestSignal)?);
+            let other = self.mean_delta(&self.pulses[p]);
             let prev = self.mapping[p].unsigned_abs() as usize - 1;
             if ch == prev {
                 return Err(Fault::TestSignal);
@@ -78,7 +144,7 @@ impl CurrentTest {
             }
         }
         self.mapping[self.phase] = (ch as i32 + 1) * delta[ch].signum();
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -96,11 +162,15 @@ impl Motor {
         let base = PWM_PERIOD / 2;
         let selected = base + (PWM_PERIOD * tenths + 500) / 1000;
         self.stop(board);
+        self.offset = None;
+        self.aligned = false;
         write!(
             out,
-            "Testing U/V/W, +{}.{}%, compare={selected}/{base}, 2 ms each, foc_stop or Ctrl+C\r\n",
+            "Testing U/V/W, +{}.{}%, compare={selected}/{base}, 2 ms each, pwm_Hz={} edge_ns={}, foc_stop or Ctrl+C\r\n",
             tenths / 10,
-            tenths % 10
+            tenths % 10,
+            self.timing.pwm_hz(),
+            (selected - base) * 1000 / self.timing.counts_per_us()
         )?;
         self.test = CurrentTest {
             selected,
@@ -122,7 +192,7 @@ impl Motor {
                 if !board.phases_low(false) {
                     return Err(Fault::Pwm);
                 }
-                if now >= self.next + PERIOD {
+                if now >= self.next + self.timing.sample_step() {
                     return Err(Fault::Deadline);
                 }
                 if now >= self.next {
@@ -133,7 +203,7 @@ impl Motor {
             Stage::PhasesLow => {
                 // 共通の EN 整定待ちが終わってから同期測定し、通電前に遮断条件を確認。
                 self.check_start_current(board)?;
-                if board.ticks() >= self.ready_at + PERIOD {
+                if board.ticks() >= self.ready_at + self.timing.sample_step() {
                     return Err(Fault::Deadline);
                 }
                 if !board.arm() {
@@ -145,7 +215,7 @@ impl Motor {
                 self.duty[self.test.phase] = self.test.selected;
                 self.start = board.ticks();
                 board.write_phases(self.duty);
-                self.next = self.start + PERIOD;
+                self.next = self.start + self.timing.sample_step() - self.timing.trigger_lead();
                 self.hold_polls = 0;
                 return Ok(None);
             }
@@ -154,7 +224,7 @@ impl Motor {
 
         // 時刻カウンターが止まった場合にも固定電圧を出し続けない。
         self.hold_polls += 1;
-        if self.hold_polls >= 4096 || now >= self.next + PERIOD {
+        if self.hold_polls >= 4096 || now >= self.next + self.timing.sample_step() {
             return Err(Fault::Deadline);
         }
         if now < self.next {
@@ -171,12 +241,12 @@ impl Motor {
             pulse.raw[pulse.count] = raw;
             pulse.count += 1;
         }
-        let ma = result?;
-        if board.ticks() >= self.next + PERIOD {
+        result?;
+        if board.ticks() >= self.next + self.timing.sample_step() {
             return Err(Fault::Deadline);
         }
-        if self.next - self.start < PULSE {
-            self.next += PERIOD;
+        if self.next - self.start + self.timing.trigger_lead() < PULSE {
+            self.next += self.timing.sample_step();
             return Ok(None);
         }
 
@@ -187,7 +257,23 @@ impl Motor {
         if !board.phases_low(false) {
             return Err(Fault::Pwm);
         }
-        self.test.identify(ma)?;
+        let verified = if self.experiment {
+            // 各相ごとに遮断してから次へ進み、3 相分が揃って初めて確定する。
+            self.test.phase < 2 || self.test.identify_small()
+        } else {
+            self.test.identify(self.sensors.gain)?
+        };
+        if !verified {
+            self.stop(board);
+            if self.wiring_ok {
+                return Ok(Some(
+                    "WARN TestSignal: inconclusive, outputs disabled, previous wiring and zero retained",
+                ));
+            }
+            return Ok(Some(
+                "WARN TestSignal: weak or inconsistent response, wiring unknown, outputs disabled, zero retained",
+            ));
+        }
         self.test.phase += 1;
         if self.test.phase < 3 {
             self.next = board.ticks() + REST;
@@ -200,6 +286,7 @@ impl Motor {
                 return Err(Fault::TestWiring);
             }
         }
+        self.wiring_ok = true;
         Ok(Some("Current test OK, outputs disabled"))
     }
 
@@ -214,6 +301,13 @@ impl Motor {
                 write!(out, "{phase} raw={raw:?} delta=[{a:+}, {b:+}, {c:+}]\r\n")?;
             }
             pulse.write_stats(phase, out)?;
+            if pulse.count > 0 {
+                write!(
+                    out,
+                    "{phase} mean_delta_x1000={:?}\r\n",
+                    self.test.mean_delta(pulse)
+                )?;
+            }
         }
         if self.test.phase == 3 {
             out.write_str("Estimated")?;

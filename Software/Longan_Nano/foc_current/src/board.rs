@@ -5,7 +5,7 @@ mod i2c;
 pub mod pwm;
 
 use core::ptr::{read_volatile, write_volatile};
-use foc_current::{EN_SETTLE_TICKS, SYSCLK_HZ, TICKS_PER_SECOND};
+use foc_current::{EN_SETTLE_TICKS, SYSCLK_HZ, TICKS_PER_SECOND, Timing};
 
 const RCU: usize = 0x4002_1000;
 const CTL: *mut u32 = RCU as *mut u32;
@@ -125,32 +125,15 @@ fn ticks() -> u64 {
     }
 }
 
-pub struct LonganNano {
-    start: u64,
-    adc: adc::Adc,
-    port: i2c::Hardware,
-    timer_running: bool,
+// 115200 bps では約 87 µs ごとに受信。低周波時に ADC の同期待ちで取りこぼさない。
+#[derive(Default)]
+struct RxQueue {
+    bytes: [Option<Result<u8, foc_current::RxError>>; 8],
+    len: usize,
 }
 
-impl LonganNano {
-    pub fn init() -> Self {
-        pwm::init_pins();
-        init_clock();
-        let start = ticks();
-        init_red_led();
-        init_usart0();
-        let adc = adc::Adc::init();
-        Self {
-            start,
-            adc,
-            port: i2c::init(),
-            timer_running: false,
-        }
-    }
-}
-
-impl foc_current::Board for LonganNano {
-    fn receive(&mut self) -> Option<Result<u8, foc_current::RxError>> {
+impl RxQueue {
+    fn read() -> Option<Result<u8, foc_current::RxError>> {
         const RBNE: u32 = 1 << 5;
         const ERRORS: u32 = 0b1111; // ORERR, NERR, FERR, PERR
 
@@ -167,6 +150,61 @@ impl foc_current::Board for LonganNano {
                 Some(Ok(byte))
             }
         }
+    }
+
+    fn capture(&mut self) {
+        if let Some(mut byte) = Self::read() {
+            if self.len == self.bytes.len() {
+                byte = Err(foc_current::RxError(8));
+            }
+            if matches!(byte, Ok(3) | Err(_)) {
+                // 処理待ちの文字より非常停止・通信異常を優先。変換完了前に EN を落とす。
+                self.len = 0;
+                pwm::cut_en();
+            }
+            self.bytes[self.len] = Some(byte);
+            self.len += 1;
+        }
+    }
+}
+
+pub struct LonganNano {
+    start: u64,
+    adc: adc::Adc,
+    port: i2c::Hardware,
+    timer_running: bool,
+    timing: Timing,
+    rx: RxQueue,
+}
+
+impl LonganNano {
+    pub fn init() -> Self {
+        pwm::init_pins();
+        init_clock();
+        let start = ticks();
+        init_red_led();
+        init_usart0();
+        let adc = adc::Adc::init();
+        Self {
+            start,
+            adc,
+            port: i2c::init(),
+            timer_running: false,
+            timing: Timing::default(),
+            rx: RxQueue::default(),
+        }
+    }
+}
+
+impl foc_current::Board for LonganNano {
+    fn receive(&mut self) -> Option<Result<u8, foc_current::RxError>> {
+        if self.rx.len == 0 {
+            return RxQueue::read();
+        }
+        self.rx.len -= 1;
+        let next = self.rx.bytes[0].take();
+        self.rx.bytes.rotate_left(1);
+        next
     }
 
     fn try_send(&mut self, byte: u8) -> bool {
@@ -199,7 +237,8 @@ impl foc_current::Board for LonganNano {
     }
 
     fn read_adc(&mut self) -> Result<[u16; 3], &'static str> {
-        self.adc.read(self.timer_running)
+        self.adc
+            .read(self.timer_running, self.timing, || self.rx.capture())
     }
 
     fn phases_low(&self, en: bool) -> bool {
@@ -231,12 +270,13 @@ impl foc_current::Board for LonganNano {
         &mut self.port
     }
 
-    fn pwm_init(&mut self) -> bool {
-        pwm::init()
+    fn pwm_init(&mut self, timing: Timing) -> bool {
+        self.timing = timing;
+        pwm::init(timing)
     }
 
     fn start_timer(&mut self, en: bool) -> bool {
-        self.timer_running = pwm::start_timer(en);
+        self.timer_running = pwm::start_timer(en, self.timing);
         self.timer_running
     }
 
@@ -256,8 +296,12 @@ impl foc_current::Board for LonganNano {
         pwm::update(duty)
     }
 
+    fn write_phases_before(&mut self, duty: [u32; 3], previous: [u32; 3], deadline: u64) -> bool {
+        pwm::update_before(duty, previous, deadline)
+    }
+
     fn pwm_ok(&self, duty: [u32; 3]) -> bool {
-        self.timer_running && pwm::pwm_ok(duty)
+        self.timer_running && pwm::pwm_ok(duty, self.timing)
     }
 
     fn disable(&mut self) {

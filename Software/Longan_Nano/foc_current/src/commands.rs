@@ -8,21 +8,27 @@ help                        List commands\r\n\
 info                        Show board, UART settings and errors\r\n\
 led [on|off|toggle]          Read or change red LED (PC13)\r\n\
 uptime                      Show elapsed seconds\r\n\
-adc_read                    Latest PA0/3/4 raw and volts, delta and mA if calibrated\r\n\
+adc_read                    Latest PA0/3/4 raw and volts, delta, mA and sum if calibrated\r\n\
+i2c_read 1 addr reg len     I2C1, 1..32 bytes (AS5600: 1 0x36 0x0C 2)\r\n\
 adc_stat                    PWM ADC count, min, max and average (raw)\r\n\
 adc_sync_test               TIMER3 CH3 -> ADC0 -> DMA0, EN and phases low\r\n\
-adc_en_test                 Read CS1/CS2/CS3 with EN high, PWM low (idle only)\r\n\
-pwm_init [pairs 1..32]      Configure PWM, disabled (default 7)\r\n\
+adc_en_test                 Single EN high, PWM low scan\r\n\
+adc_noise_test              64 scans with EN high, PWM low\r\n\
+experiment on|off           Idle only, on logs foc_start/foc_current overcurrent\r\n\
+pwm_init [pairs [kHz]]      1..32 pairs, 5|10|20 kHz (default 20)\r\n\
 current_config <U> <V> <W> <trip_mA>   Signed mV/A, trip 1..10000 mA\r\n\
 current_zero                EN high, PWM low, settle 5 ms then measure offsets\r\n\
 current_test [delta_pct]    Pulse U/V/W, 0.1..10.0%, default 0.5%, 2 ms each\r\n\
-foc_start <rpm> [amp_pct]   Open loop 1..300 rpm, amp 0..50%, default 2%, rpm*pairs <= 3000\r\n\
+motor_ident [vbus_mV]       Locked rotor, +/-1% max, CSV (default 9000)\r\n\
+foc_start <rpm> [amp_pct]   1..300 rpm, amp 0..50% (2, experiment 20), rpm*pairs <= 3000\r\n\
+foc_diag                    Open loop motor and AS5600 diagnostics\r\n\
 foc_amp <amp_pct>           Open loop only, ramp to 0..50% in 250 ms\r\n\
 current_pi <kp> <ki>        bp/A, bp/(A*s)\r\n\
-foc_limit <1..10>           Current PI voltage limit (% bus)\r\n\
+foc_limit <1..50>           PI and alignment limit (% bus)\r\n\
 foc_dir <-1|1> | foc_offset <0..35999 cdeg>\r\n\
-foc_align <mA>              Rotate one electrical turn\r\n\
-foc_current <Iq_mA>         Id=0, signed Iq, 0 stops\r\n\
+foc_align [mA]              Voltage ramp, experiment default 150 mA\r\n\
+foc_trial <Iq_mA>           +/-1..100 mA, 2 s, 60 rpm trip\r\n\
+foc_current <Iq_mA>         Continuous, signed Iq, 0 stops\r\n\
 pwm_info | foc_info | foc_stop | Ctrl+C\r\n\
 reboot                      Reset the MCU\r\n";
 
@@ -30,6 +36,8 @@ pub enum Action {
     Prompt,
     Info,
     Adc(AdcReport),
+    I2c(crate::foc::I2cRead),
+    Diag,
     Reboot,
 }
 
@@ -62,6 +70,14 @@ pub(super) fn run(
         }
         ["led", args @ ..] => led(args, board, out)?,
         ["uptime"] => write!(out, "uptime: {} s\r\n", board.uptime_seconds())?,
+        ["foc_diag"] => match motor.check_diag() {
+            Ok(()) => return Ok(Action::Diag),
+            Err(reason) => write!(out, "error: {reason}\r\n")?,
+        },
+        ["i2c_read", args @ ..] => match motor.i2c_read(args, board.ticks() as u32) {
+            Ok(read) => return Ok(Action::I2c(read)),
+            Err(reason) => write!(out, "error: {reason}\r\n")?,
+        },
         ["adc_read"] => match motor.adc_read(board) {
             Ok(report) => return Ok(Action::Adc(report)),
             Err(reason) => write!(out, "error: {reason}\r\n")?,
@@ -79,19 +95,22 @@ pub(super) fn run(
         }
         [
             "help" | "info" | "uptime" | "reboot" | "adc_read" | "adc_stat" | "adc_en_test"
-            | "adc_sync_test",
+            | "adc_sync_test" | "foc_diag",
             ..,
         ] => {
             out.write_str("error: expected no arguments\r\n")?;
         }
-        args => match parse(args) {
+        args => match parse(args, motor.experiment) {
             Some(cmd) => motor.execute(cmd, board, out)?,
             None if matches!(args, ["current_test", ..]) => {
                 out.write_str("error: current_test [delta_pct 0.1..10.0, default 0.5]\r\n")?;
             }
             None if matches!(
                 args,
-                ["foc_current" | "foc_stop" | "foc_start" | "foc_amp", ..]
+                [
+                    "foc_trial" | "foc_current" | "foc_stop" | "foc_start" | "foc_amp",
+                    ..
+                ]
             ) =>
             {
                 motor.stop(board);
@@ -136,9 +155,12 @@ fn led(args: &[&str], board: &mut impl Board, out: &mut impl Write) -> fmt::Resu
 }
 
 pub enum Command {
-    Init(i32),
+    Noise,
+    Experiment(bool),
+    Init(i32, crate::Timing),
     Config([i32; 3], i32),
     Zero,
+    Ident(u32),
     Test(u32), // 選択相と他相の差、0.1 ポイント単位
     Start(u32, i32),
     Amp(i32),
@@ -147,6 +169,7 @@ pub enum Command {
     Direction(i32),
     Offset(i32),
     Align(i32),
+    Trial(i32),
     Current(i32),
     Stop,
 }
@@ -161,29 +184,49 @@ fn test_delta(text: &str) -> Option<u32> {
     (1..=100).contains(&tenths).then_some(tenths)
 }
 
-fn parse(args: &[&str]) -> Option<Command> {
+fn parse(args: &[&str], experiment: bool) -> Option<Command> {
     use Command::*;
+    let timing = crate::Timing::default();
     let number = |s: &str, range: core::ops::RangeInclusive<i32>| {
         s.parse::<i32>().ok().filter(|n| range.contains(n))
     };
     let gain = |s: &str| number(s, -10000..=10000).filter(|&n| n != 0);
     Some(match args {
-        ["pwm_init"] => Init(7),
-        ["pwm_init", n] => Init(number(n, 1..=32)?),
+        ["adc_noise_test"] => Noise,
+        ["experiment", "on"] => Experiment(true),
+        ["experiment", "off"] => Experiment(false),
+        ["pwm_init"] => Init(7, timing),
+        ["pwm_init", n] => Init(number(n, 1..=32)?, timing),
+        ["pwm_init", n, khz] => Init(
+            number(n, 1..=32)?,
+            match *khz {
+                "5" => crate::Timing::Khz5,
+                "10" => crate::Timing::Khz10,
+                "20" => crate::Timing::Khz20,
+                _ => return None,
+            },
+        ),
         ["current_config", u, v, w, trip] => {
             Config([gain(u)?, gain(v)?, gain(w)?], number(trip, 1..=10000)?)
         }
         ["current_zero"] => Zero,
+        ["motor_ident"] => Ident(9000),
+        ["motor_ident", mv] => Ident(number(mv, 1..=60000)? as u32),
         ["current_test"] => Test(5),
         ["current_test", delta] => Test(test_delta(delta)?),
-        ["foc_start", rpm] => Start(number(rpm, 1..=300)? as u32, 2),
+        ["foc_start", rpm] => Start(
+            number(rpm, 1..=300)? as u32,
+            if experiment { 20 } else { 2 },
+        ),
         ["foc_start", rpm, amp] => Start(number(rpm, 1..=300)? as u32, number(amp, 0..=50)?),
         ["foc_amp", amp] => Amp(number(amp, 0..=50)?),
         ["current_pi", kp, ki] => Gains(number(kp, 1..=10000)?, number(ki, 0..=1000000)?),
-        ["foc_limit", n] => Limit(number(n, 1..=10)? * 100),
+        ["foc_limit", n] => Limit(number(n, 1..=50)? * 100),
         ["foc_dir", n] => Direction(number(n, -1..=1).filter(|&n| n != 0)?),
         ["foc_offset", n] => Offset(number(n, 0..=35999)?),
+        ["foc_align"] if experiment => Align(150),
         ["foc_align", n] => Align(number(n, 1..=10000)?),
+        ["foc_trial", n] => Trial(number(n, -100..=100).filter(|&v| v != 0)?),
         ["foc_current", n] => Current(number(n, -10000..=10000)?),
         ["foc_stop"] => Stop,
         _ => return None,

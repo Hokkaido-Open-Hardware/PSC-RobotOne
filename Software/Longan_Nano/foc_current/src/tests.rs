@@ -3,11 +3,13 @@ extern crate std;
 use super::*;
 use foc::Fault;
 use i2c::{Port, Reg, Speed};
-const STEP: u64 = TICKS_PER_SECOND / current::HZ as u64;
+const STEP: u64 = Timing::Khz20.sample_step();
+const CURRENT_STEP: u64 = Timing::Khz20.step();
 #[derive(Default)]
 struct Sensor {
     fault: Option<i2c::Fault>,
     raw: u16,
+    angle: u16,
     status: u8,
     index: usize,
     register: u8,
@@ -45,6 +47,8 @@ impl Port for Sensor {
                 let [hi, lo] = self.raw.to_be_bytes();
                 let byte = match self.register.wrapping_add(self.index as u8) {
                     0x0b => self.status,
+                    0x0e => self.angle.to_be_bytes()[0],
+                    0x0f => self.angle.to_be_bytes()[1],
                     0x0c | 0x03 => hi,
                     0x0d | 0x04 => lo,
                     other => other,
@@ -95,6 +99,7 @@ struct MockBoard {
     timer_failure: bool,
     pin_failure: bool,
     initialized: bool,
+    timing: Timing,
     arm_failure: bool,
     enables: usize,
     duty: [u32; 3],
@@ -112,6 +117,10 @@ struct MockBoard {
     led: bool,
     rebooted: bool,
     scans: usize,
+    scan_sequence: Option<[[u16; 3]; 3]>,
+    scan_index: usize,
+    pwm_delay: u64,
+    trigger_ticks: Option<std::vec::Vec<u64>>,
     sample: [u16; 3],
     fault: Option<&'static str>,
 }
@@ -157,10 +166,32 @@ impl Board for MockBoard {
                 self.low_scans += 1;
             }
         }
+        if self.active
+            && let Some(edges) = &mut self.trigger_ticks
+        {
+            // 20 kHz 時の次の CH3 と 3ch 変換時間を再現。CPU 処理時間は含めない。
+            assert_eq!(self.timing, Timing::Khz20);
+            let period = SECOND / u64::from(self.timing.pwm_hz());
+            let cnt = (self.now % period) as u32 * 4;
+            let mut edge = self.now - self.now % period + u64::from(self.timing.sample_at() / 4);
+            if !self.timing.trigger_window(cnt) {
+                edge += period;
+            }
+            edges.push(edge);
+            self.now = edge + u64::from(timing::SCAN_COUNTS / 4);
+        }
         self.scans += 1;
         match self.fault {
             Some(reason) => Err(reason),
-            None => Ok(self.sample),
+            None => {
+                if let Some(scans) = self.scan_sequence {
+                    let raw = scans[self.scan_index % 3];
+                    self.scan_index += 1;
+                    Ok(raw)
+                } else {
+                    Ok(self.sample)
+                }
+            }
         }
     }
 
@@ -196,7 +227,8 @@ impl Board for MockBoard {
     fn port(&mut self) -> &mut impl Port {
         &mut self.sensor
     }
-    fn pwm_init(&mut self) -> bool {
+    fn pwm_init(&mut self, timing: Timing) -> bool {
+        self.timing = timing;
         assert!(!self.active);
         self.initialized = true;
         true
@@ -221,6 +253,9 @@ impl Board for MockBoard {
             compared: true,
             started: true,
             complete: true,
+            dma_ticks: self.now,
+            dma_cnt: ((self.timing.sample_at() + timing::SCAN_COUNTS / self.timing.divider())
+                % PERIOD) as u16,
             ..AdcSyncStatus::default()
         }))
     }
@@ -232,8 +267,17 @@ impl Board for MockBoard {
         !self.arm_failure
     }
     fn write_phases(&mut self, duty: [u32; 3]) {
-        assert!(self.active && duty.iter().all(|&v| v <= PERIOD));
+        assert!(self.active && duty.iter().all(|&v| v <= MAX_COMPARE));
         self.duty = duty;
+    }
+    fn write_phases_before(&mut self, duty: [u32; 3], previous: [u32; 3], deadline: u64) -> bool {
+        assert_eq!(self.duty, previous);
+        self.now += core::mem::take(&mut self.pwm_delay);
+        if self.now >= deadline {
+            return false;
+        }
+        self.write_phases(duty);
+        true
     }
     fn pwm_ok(&self, duty: [u32; 3]) -> bool {
         self.en && self.timer_running && self.active && self.duty == duty
@@ -261,7 +305,7 @@ impl MockBoard {
     }
 
     fn drain(&mut self, shell: &mut Shell) {
-        for _ in 0..2048 {
+        for _ in 0..8192 {
             if shell.tx.len == 0 && shell.report.is_none() {
                 return;
             }
@@ -288,13 +332,13 @@ fn adc_read_triggers_one_scan_per_line() {
     assert_eq!(board.scans, 0);
     assert_eq!(
         board.run(&mut shell, b"\r\n"),
-        "\r\nPA0=0(0.000V) PA3=2048(1.650V) PA4=4095(3.300V)\r\nPSC-MCU> "
+        "\r\nPA0=0(0.000V) PA3=2048(1.650V) PA4=4095(3.300V)\r\nCS1/CS2/CS3 delta=N/A UVW_mA=N/A sum_mA=N/A (uncalibrated)\r\nPSC-MCU> "
     );
     assert_eq!(board.scans, 1);
     board.sample = [4095, 1, 0];
     assert_eq!(
         board.run(&mut shell, b"adc_read\n"),
-        "adc_read\r\nPA0=4095(3.300V) PA3=1(0.001V) PA4=0(0.000V)\r\nPSC-MCU> "
+        "adc_read\r\nPA0=4095(3.300V) PA3=1(0.001V) PA4=0(0.000V)\r\nCS1/CS2/CS3 delta=N/A UVW_mA=N/A sum_mA=N/A (uncalibrated)\r\nPSC-MCU> "
     );
     assert_eq!(board.scans, 2);
 }
@@ -388,6 +432,10 @@ impl MockBoard {
         }
     }
 
+    fn current_step(&mut self, s: &mut Shell) {
+        self.advance_us(s, 500);
+    }
+
     fn settle(&mut self, s: &mut Shell) {
         for _ in 0..20 {
             self.step(s);
@@ -436,7 +484,8 @@ fn startup_requires_explicit_settings_and_calibration() {
         "current_config 1 1 1 -5",
         "foc_dir 0",
         "current_pi -1 1",
-        "foc_limit 11",
+        "foc_limit 0",
+        "foc_limit 51",
         "foc_offset 36000",
         "foc_align -2",
         "foc_current 0 extra",
@@ -475,25 +524,35 @@ fn startup_requires_explicit_settings_and_calibration() {
 
 #[test]
 fn sensor_polarity_zero_span_and_rails() {
-    let mut sensors = current::Sensors::default();
-    sensors.gain = [806, -403, 806];
-    sensors.trip = 1000;
+    let mut sensors = current::Sensors {
+        gain: [806, -403, 806],
+        trip: 1000,
+        ..Default::default()
+    };
     sensors.begin_zero();
     for i in 0..64 {
-        assert_eq!(sensors.calibrate([2000 + i % 3, 2300, 2100]), Ok(i == 63));
+        assert_eq!(
+            sensors.zero_sample([2000 + i % 3, 2300, 2100], false),
+            Ok(i == 63)
+        );
     }
+    sensors.finish_zero(false).unwrap();
     assert_eq!(sensors.zero, Some([2001, 2300, 2100]));
     assert_eq!(sensors.measure([2201, 2350, 2000]), Ok([200, -100, -100]));
     sensors.begin_zero();
-    sensors.calibrate([2000; 3]).unwrap();
-    assert_eq!(sensors.calibrate([2033; 3]), Err(Fault::UnstableZero));
+    sensors.zero_sample([2000; 3], false).unwrap();
+    assert_eq!(
+        sensors.zero_sample([2033; 3], false),
+        Err(Fault::UnstableZero)
+    );
     assert!(sensors.zero.is_none());
     for raw in [0, 30, 4095] {
         sensors.begin_zero();
         for _ in 0..63 {
-            sensors.calibrate([raw; 3]).unwrap();
+            sensors.zero_sample([raw; 3], false).unwrap();
         }
-        assert_eq!(sensors.calibrate([raw; 3]), Err(Fault::SensorRange));
+        assert!(sensors.zero_sample([raw; 3], false).unwrap());
+        assert_eq!(sensors.finish_zero(false), Err(Fault::SensorRange));
     }
 }
 
@@ -520,16 +579,191 @@ fn park_and_inverse_agree_with_three_phase_sine() {
 fn pi_limits_both_axes_and_resets() {
     let mut pi = current::Controller::default();
     for _ in 0..4000 {
-        assert_eq!(pi.step([0, 3000], [0, 0]), [0, 200]);
+        assert_eq!(pi.step([0, 3000], [0, 0], 4000), [0, 200]);
     }
-    assert_eq!(pi.step([0, 0], [0, 0]), [0, 0]);
+    assert_eq!(pi.step([0, 0], [0, 0], 4000), [0, 0]);
     for _ in 0..400 {
-        let [d, q] = pi.step([-500, 500], [0, 0]);
+        let [d, q] = pi.step([-500, 500], [0, 0], 4000);
         assert!(d < 0 && q >= 0 && d.abs() + q.abs() <= 200);
     }
-    assert_ne!(pi.step([0, 0], [0, 0]), [0, 0]);
+    assert_ne!(pi.step([0, 0], [0, 0], 4000), [0, 0]);
     pi.reset();
-    assert_eq!(pi.step([0, 0], [0, 0]), [0, 0]);
+    assert_eq!(pi.step([0, 0], [0, 0], 4000), [0, 0]);
+}
+
+#[test]
+fn foc_limit_accepts_one_through_fifty_and_preserves_per_mode_settings() {
+    let (mut s, mut b) = (Shell::new(), MockBoard::default());
+    for (mode, default) in [("off", 200), ("on", 2000)] {
+        let r = b.run(
+            &mut s,
+            std::format!("experiment {mode}\rpwm_init\rfoc_info\r").as_bytes(),
+        );
+        assert!(r.contains(&std::format!("limit_bp={default} ")), "{r}");
+        for pct in 1..=50 {
+            let r = b.run(
+                &mut s,
+                std::format!("foc_limit {pct}\rfoc_info\r").as_bytes(),
+            );
+            assert!(
+                !r.contains("error:") && r.contains(&std::format!("limit_bp={} ", pct * 100)),
+                "{r}"
+            );
+        }
+        for invalid in ["0", "51", "-1", "1.5"] {
+            let r = b.run(
+                &mut s,
+                std::format!("foc_limit {invalid}\rfoc_info\r").as_bytes(),
+            );
+            assert!(r.contains("error:") && r.contains("limit_bp=5000 "), "{r}");
+        }
+    }
+    let r = b.run(&mut s, b"foc_limit 20\rexperiment off\rfoc_info\r");
+    assert!(r.contains("limit_bp=5000 "), "{r}");
+    assert!(b.phases_low(false));
+}
+
+#[test]
+fn fifty_percent_pi_limit_keeps_pwm_inside_low_side_window() {
+    let mut pi = current::Controller::experiment();
+    pi.limit = 5000;
+    let hz = Timing::Khz20.control_hz();
+    for sign in [-1, 1] {
+        let voltage = pi.step([0, sign * 6000], [0; 2], hz);
+        assert_eq!(voltage, [0, sign * 5000]);
+        for angle in (0..field::TURN).step_by(128) {
+            let duty = field::phases(angle, voltage);
+            assert!(duty.iter().all(|&x| x <= PERIOD));
+            let (pwm, _) = field::low_side_pwm(duty);
+            assert!(pwm.iter().all(|&x| x <= MAX_COMPARE));
+        }
+    }
+}
+
+#[test]
+fn pi_preload_compensates_proportional_voltage_and_limits_both_axes() {
+    let mut pi = current::Controller::experiment();
+    pi.ki = 0;
+    for hz in [2000, 2500, 4000] {
+        for (prior, expected) in [
+            ([300, -200], [300, -200]),
+            ([1200, -800], [1200, -800]),
+            ([2400, -1600], [1200, -800]),
+        ] {
+            pi.preload(prior, [0, 1], [110, -20], hz);
+            assert_eq!(pi.step([0, 1], [110, -20], hz), expected);
+        }
+    }
+}
+
+#[test]
+fn current_pi_runs_twice_per_encoder_period_and_integrates_at_two_khz() {
+    let (mut s, mut b) = configured();
+    b.run(
+        &mut s,
+        b"current_pi 1 20000\rfoc_offset 0\rfoc_current 100\r",
+    );
+    b.settle(&mut s);
+    let (scans, reads) = (b.scans, b.sensor.reads);
+    for _ in 0..200 {
+        b.step(&mut s); // 250 µs ごとにポーリング、通算 50 ms
+    }
+    assert_eq!(b.timing.pwm_hz(), 20000);
+    assert_eq!(CURRENT_STEP, SECOND / 2000);
+    assert_eq!(b.scans - scans, 100);
+    assert_eq!(b.sensor.reads - reads, 50 * 3);
+    // 初回の 1 mA から 100 mA までの和 5050、以降 1 回は 100 mA。
+    // Ki * 5150 / (1000 * 2000) = 51.5 bp。比例項は 0.1 bp。
+    let r = b.run(&mut s, b"foc_info\r");
+    assert!(
+        r.contains("Udq_bp=[0, 52]") && r.contains("current_Hz=2000 encoder_Hz=1000"),
+        "{r}"
+    );
+}
+
+#[test]
+fn single_current_deadline_holds_pwm_and_pi_then_recovers_without_catch_up() {
+    let us = SECOND / 1_000_000;
+    let experiment = || {
+        let (mut s, mut b) = verified(Timing::Khz20);
+        b.run(&mut s, b"experiment on\rfoc_current 100\r");
+        b.settle(&mut s);
+        for _ in 0..40 {
+            b.current_step(&mut s);
+        }
+        (s, b)
+    };
+    let (mut s, mut b) = experiment();
+    let (mut reference, mut normal) = experiment();
+    let starts = (b.en_rises, b.enables);
+    for cause in ["entry", "adc", "write", "entry"] {
+        let due = b.now + CURRENT_STEP;
+        let previous = b.duty;
+        let before = b.run(&mut s, b"foc_info\r");
+        let state = before
+            .lines()
+            .find(|line| line.starts_with("target_mA="))
+            .unwrap();
+        match cause {
+            "entry" => b.now = due + CURRENT_STEP,
+            "adc" => {
+                b.trigger_ticks = Some(std::vec::Vec::new());
+                b.now = due + 400 * us;
+            }
+            _ => {
+                b.now = due;
+                b.pwm_delay = CURRENT_STEP;
+            }
+        }
+        for _ in 0..20 {
+            s.poll(&mut b);
+        }
+        b.trigger_ticks = None;
+        let r = b.run(&mut s, b"foc_info\r");
+        assert!(
+            b.pwm_ok(previous) && r.contains(state) && r.contains("fault=None"),
+            "{cause}: {r}"
+        );
+        b.now = due + 2 * CURRENT_STEP - 1;
+        s.poll(&mut b);
+        assert!(b.pwm_ok(previous));
+        b.now += 1;
+        for _ in 0..20 {
+            s.poll(&mut b);
+        }
+        normal.current_step(&mut reference);
+        let r = b.run(&mut s, b"foc_info\r");
+        let baseline = normal.run(&mut reference, b"foc_info\r");
+        let expected = baseline
+            .lines()
+            .find(|line| line.starts_with("target_mA="))
+            .unwrap();
+        assert!(
+            b.pwm_ok(normal.duty) && r.contains(expected),
+            "{cause}: {r}"
+        );
+        assert_eq!((b.en_rises, b.enables), starts);
+    }
+}
+
+#[test]
+fn a_second_consecutive_current_deadline_stops_and_manual_stop_still_works() {
+    for stop in [b"".as_slice(), b"foc_stop\r", b"foc_current 0\r", b"\x03"] {
+        let (mut s, mut b) = running();
+        let old = b.duty;
+        b.advance_us(&mut s, 1000);
+        assert!(b.pwm_ok(old));
+        if stop.is_empty() {
+            b.advance_us(&mut s, 1000);
+            assert!(
+                b.run(&mut s, b"foc_info\r")
+                    .contains("fault=Some(Deadline)")
+            );
+        } else {
+            b.run(&mut s, stop);
+        }
+        assert!(b.phases_low(false));
+    }
 }
 
 #[test]
@@ -583,7 +817,7 @@ fn idle_adc_read_uses_fresh_sample_and_signed_calibration_without_updating_stats
     let reply = b.run(&mut s, b"adc_read\r");
     assert!(reply.contains("PA0=2028(1.634V) PA3=2014(1.623V) PA4=2016(1.625V)"));
     assert!(
-        reply.contains("delta=[+10, -5, -5] UVW_mA=[54, 27, -13]"),
+        reply.contains("delta=[+10, -5, -5] UVW_mA=[54, 27, -13] sum_mA=68"),
         "{reply}"
     );
     assert!(!reply.contains("count="));
@@ -606,12 +840,12 @@ fn idle_adc_read_uses_fresh_sample_and_signed_calibration_without_updating_stats
 fn adc_during_control_uses_last_sample_and_stop_never_waits_for_tx() {
     let (mut s, mut b) = running();
     b.sample = [2048, 2148, 1948];
-    b.step(&mut s);
+    b.current_step(&mut s);
     let scans = b.scans;
     b.sample = [2048; 3];
     let reply = b.run(&mut s, b"adc_read\r");
     assert!(reply.contains("PA3=2148"));
-    assert!(reply.contains("delta=[+0, +100, -100] UVW_mA=[0, 100, -100]"));
+    assert!(reply.contains("delta=[+0, +100, -100] UVW_mA=[0, 100, -100] sum_mA=0"));
     assert!(!reply.contains("count="));
     assert!(
         b.run(&mut s, b"adc_stat\r")
@@ -623,7 +857,7 @@ fn adc_during_control_uses_last_sample_and_stop_never_waits_for_tx() {
     b.feed(&mut s, b"adc_stat\rfoc_info\rfoc_stop\r");
     assert!(!b.active);
     b.feed(&mut s, b"foc_current -10\r\x03");
-    b.step(&mut s);
+    b.current_step(&mut s);
     assert!(!b.active);
     assert_eq!(b.enables, 1);
     b.blocked = false;
@@ -639,7 +873,13 @@ fn failures_before_arm_and_during_control_disable_outputs() {
     ] {
         let (mut s, mut b) = running();
         b.sample = raw;
-        b.step(&mut s);
+        if reason == "PhaseSum" {
+            for _ in 0..2 {
+                b.current_step(&mut s);
+                assert!(b.active);
+            }
+        }
+        b.current_step(&mut s);
         assert!(!b.active);
         assert!(b.run(&mut s, b"foc_info\r").contains(reason));
         assert!(
@@ -676,7 +916,7 @@ fn failures_before_arm_and_during_control_disable_outputs() {
             }
             "Magnet" => b.sensor.status = 0,
             "I2c" => b.sensor.nack = true,
-            "Deadline" => b.now += STEP,
+            "Deadline" => b.now += 3 * CURRENT_STEP,
             "UART" => b.rx = Some(Err(RxError(8))),
             _ => {
                 for _ in 0..1000 {
@@ -693,30 +933,32 @@ fn failures_before_arm_and_during_control_disable_outputs() {
 }
 
 #[test]
-fn alignment_requires_current_and_correct_encoder_travel() {
+fn voltage_alignment_uses_configured_pairs_without_pi_tracking() {
     for (direction, motion, success) in [
         (1, 585, true),
         (-1, -585, true),
-        (1, -585, false),
+        (1, -585, true),
+        // 旧判定で 8 極対相当、または移動量の許容範囲外でも 7 極対で始動する。
+        (1, 512, true),
+        (1, -450, true),
+        (1, 700, true),
         (1, 0, false),
-        (1, 512, false),
     ] {
         let (mut s, mut b) = configured();
         b.sensor.raw = 3900;
         if direction < 0 {
             b.run(&mut s, b"foc_dir -1\r");
         }
-        b.run(&mut s, b"foc_align 200\r");
+        b.run(&mut s, b"current_pi 1 0\rfoc_align 200\r");
         b.settle(&mut s);
         assert!(b.active);
         for tick in 1..=10008 {
             let progress = (tick - 4000_i32).clamp(0, 4000);
-            let angle = core::f64::consts::TAU * f64::from(progress) / 4000.0;
-            let amplitude = 200.0 * f64::from(tick.min(4000)) / 4000.0;
-            b.sample = [0, 1, 2].map(|phase| {
-                let theta = angle - core::f64::consts::TAU * f64::from(phase) / 3.0;
-                (2048.0 + amplitude * theta.cos()).round() as u16
-            });
+            // 電流応答がゼロでも電圧波形は生成される。開始・終了時は +α に固定。
+            if tick == 2001 || tick == 9001 {
+                let amp = if tick == 2001 { 100 } else { 200 };
+                assert_eq!(b.duty, field::phases(0, [amp, 0]));
+            }
             b.sensor.raw = (3900 + motion * progress / 4000).rem_euclid(4096) as u16;
             b.step(&mut s);
         }
@@ -724,17 +966,51 @@ fn alignment_requires_current_and_correct_encoder_travel() {
         let info = b.run(&mut s, b"foc_info\r");
         assert_eq!(info.contains("offset_cdeg=Some("), success, "{info}");
         if success {
-            let expected =
-                field::cdeg((direction * i32::from(b.sensor.raw) * 48 * 7).rem_euclid(field::TURN));
+            let expected = field::cdeg(
+                (motion.signum() * i32::from(b.sensor.raw) * 48 * 7).rem_euclid(field::TURN),
+            );
             assert!(info.contains(&std::format!("offset_cdeg=Some({expected})")));
             b.sample = [2048; 3];
-            b.run(&mut s, b"foc_current 25\r");
+            b.run(&mut s, b"foc_current 100\r");
             b.settle(&mut s);
             assert!(b.active);
         } else {
-            assert!(info.contains("Some(Alignment)"), "{info}");
+            assert!(
+                info.contains("Some(Alignment)") && info.contains("zero=Some("),
+                "{info}"
+            );
+            assert!(info.contains("no rotor movement"), "{info}");
         }
     }
+}
+
+#[test]
+fn alignment_holds_ramp_voltage_but_trips_on_one_overcurrent_sample() {
+    let (mut s, mut b) = configured();
+    b.run(&mut s, b"foc_limit 8\rfoc_align 100\r");
+    b.settle(&mut s);
+    for _ in 0..1000 {
+        b.step(&mut s);
+    }
+    b.sample = [2168, 1988, 1988];
+    for _ in 0..80 {
+        b.step(&mut s);
+    }
+    let duty = b.duty;
+    assert!(duty[0] > PERIOD / 2 && duty[0] < field::phases(0, [300, 0])[0]);
+    b.sample = [2048; 3];
+    for _ in 0..2000 {
+        b.step(&mut s);
+    }
+    assert_eq!(b.duty, duty);
+    b.sample = [3048, 1548, 1548];
+    b.step(&mut s);
+    assert!(b.phases_low(false));
+    let r = b.run(&mut s, b"foc_info\r");
+    assert!(
+        r.contains("Overcurrent") && r.contains("offset_cdeg=None"),
+        "{r}"
+    );
 }
 
 #[test]
@@ -791,7 +1067,7 @@ fn invalid_current_or_stop_command_never_keeps_old_target() {
 fn overcurrent_report_contains_the_tripping_sample() {
     let (mut s, mut b) = running();
     b.sample = [3048, 1548, 1548];
-    b.step(&mut s);
+    b.current_step(&mut s);
     let reply = b.run(&mut s, b"foc_info\r");
     assert!(reply.contains("fault=Some(Overcurrent)"));
     assert!(reply.contains("UVW_mA=Some([1000, -500, -500])"));
@@ -1022,7 +1298,8 @@ fn foc_info_after_zero_matches_the_reported_sensor_setup() {
         "FOC Idle enabled=false stage=Off pairs=7 direction=1 raw=0 status=0x00 offset_cdeg=None fault=None\r\n",
         "mV_per_A=[150, 150, 150] trip_mA=200 zero=Some([2018, 2019, 2021]) adc=Some([2018, 2019, 2021]) UVW_mA=None\r\n",
         "target_mA=0 ref_dq_mA=[0, 0] dq_mA=[0, 0] Udq_bp=[0, 0] compare_UVW=[0, 0, 0]\r\n",
-        "kp=200 ki=2000 limit_bp=200 current_Hz=4000 encoder_Hz=1000 max_cycle_us=0\r\n",
+        "wiring_ok=false aligned=false corrected_mA=None\r\n",
+        "kp=200 ki=2000 limit_bp=200 pwm_Hz=20000 current_Hz=2000 encoder_Hz=1000 max_cycle_us=0\r\n",
         "PSC-MCU> "
     );
     // リング末尾をまたぐ場合も改行・表示・次の入力エコーが混ざらない。
@@ -1135,7 +1412,8 @@ fn uart_shutdown_still_invalidates_calibration_from_start_until_stop() {
 fn idle_uart_fault_does_not_hide_motor_fault_or_overflow() {
     let (mut s, mut b) = running();
     b.sample = [3048, 1548, 1548];
-    b.step(&mut s);
+    b.current_step(&mut s);
+    b.drain(&mut s);
     b.blocked = true;
     b.feed(&mut s, b"help\rhelp\rhelp\r");
     b.blocked = false;
@@ -1151,7 +1429,7 @@ fn report_keeps_one_snapshot_and_ctrl_c_stops_immediately() {
     b.feed(&mut s, b"foc_info\r");
     assert!(s.report.is_some());
     b.sample = [2048, 2148, 1948];
-    b.step(&mut s);
+    b.current_step(&mut s);
     let reply = b.run(&mut s, b"");
     assert!(reply.contains("enabled=true stage=Pwm"));
     assert!(reply.contains("status=0x20"));
@@ -1252,7 +1530,7 @@ fn current_test_reports_all_sensor_permutations_and_polarities() {
                 assert!(b.phases_low(false));
             }
             assert_eq!(b.enables, 3);
-            assert_eq!(b.scans - scans, 3 * (1 + 8));
+            assert_eq!(b.scans - scans, 3 * (8 + 8));
             assert_eq!(b.sensor.reads, 0);
             let reply = b.run(&mut s, b"foc_info\r");
             assert!(reply.contains(&expected), "{reply}");
@@ -1285,7 +1563,7 @@ fn current_test_weak_last_sample_preserves_all_eight_scans() {
     b.run(&mut s, b"current_test\r");
     let before = b.scans;
     b.settle(&mut s);
-    assert_eq!(b.scans, before + 1); // 通電前の確認用 ADC は集計対象外。
+    assert_eq!(b.scans, before + 8); // 通電前の確認用 ADC は集計対象外。
     let start = b.now;
     b.blocked = true;
     for (i, sample) in [
@@ -1302,23 +1580,36 @@ fn current_test_weak_last_sample_preserves_all_eight_scans() {
     .enumerate()
     {
         b.sample = sample;
-        b.now = start + (i as u64 + 1) * STEP - 1;
+        b.now = start + (i as u64 + 1) * STEP - b.timing.trigger_lead() - 1;
         s.poll(&mut b);
-        assert_eq!(b.scans, before + 1 + i);
+        assert_eq!(b.scans, before + 8 + i);
         assert!(b.pwm_ok([2727, 2700, 2700]));
         b.now += 1;
         s.poll(&mut b);
-        assert_eq!(b.scans, before + 2 + i);
+        assert_eq!(b.scans, before + 9 + i);
     }
-    assert_eq!(b.now - start, TICKS_PER_SECOND * 2 / 1000);
+    assert_eq!(
+        b.now - start + b.timing.trigger_lead(),
+        TICKS_PER_SECOND * 2 / 1000
+    );
     assert!(b.phases_low(false));
     b.blocked = false;
-    let reply = b.run(&mut s, b"");
-    assert!(reply.contains("error: TestSignal, outputs disabled"));
+    // 最終サンプルは弱くても U 平均は十分。次相の試験を継続する。
+    b.sample = [2019, 2019, 2020];
+    b.now += TICKS_PER_SECOND / 20;
+    s.poll(&mut b);
+    b.settle(&mut s);
+    assert!(b.pwm_ok([2700, 2727, 2700]));
+    for _ in 0..8 {
+        b.step(&mut s);
+    }
+    let reply = b.run(&mut s, b"foc_info\r");
+    assert!(reply.contains("WARN TestSignal") && reply.contains("zero=Some("));
+    assert!(reply.contains("U mean_delta_x1000=[6375, -3125, -3375]"));
     assert!(reply.contains("U raw=[2018, 2019, 2018] delta=[-1, +0, -2]"));
     assert!(reply.contains("U count=8 min=[2018, 2009, 2010] max=[2039, 2020, 2021] avg=[2025.375, 2015.875, 2016.625]"), "{reply}");
-    assert!(!reply.contains("V count=") && !reply.contains("W count="));
-    assert_eq!(b.enables, 1);
+    assert!(reply.contains("V count=8") && !reply.contains("W count="));
+    assert_eq!(b.enables, 2);
 }
 
 #[test]
@@ -1407,6 +1698,7 @@ fn current_test_cuts_power_on_fault_even_if_uart_is_blocked() {
                 "Deadline" => b.now += STEP,
                 "Uart" => b.rx = Some(Err(RxError(8))),
                 "TestSignal" => {
+                    b.sample = [2148, 1948, 2048]; // 主相応答あり、1ch が欠落
                     for _ in 0..7 {
                         b.step(&mut s);
                     }
@@ -1708,7 +2000,7 @@ fn voltage_running() -> (Shell, MockBoard) {
     assert!(b.phases_low(true));
     b.settle(&mut s);
     assert!(b.pwm_ok([2700; 3]));
-    assert_eq!(b.scans, before + 1);
+    assert_eq!(b.scans, before + 8);
     assert_eq!(b.sensor.reads, 0);
     (s, b)
 }
@@ -1721,7 +2013,7 @@ fn voltage_ramps_rotates_and_monitors_all_cycles_without_encoder() {
         b.step(&mut s);
     }
     assert_eq!(b.scans - scans, 4000);
-    assert!(b.pwm_ok([2305, 1370, 3240]));
+    assert!(b.pwm_ok([2700, 1765, 3635]));
     assert!(b.run(&mut s, b"foc_amp 34\r").contains("target_amp=34%"));
     for _ in 0..500 {
         b.step(&mut s);
@@ -1777,7 +2069,7 @@ fn voltage_adc_read_and_stat_take_independent_snapshots_without_extra_conversion
         reply.contains("PA0=2048(1.650V) PA3=2148(1.731V) PA4=1948(1.570V)"),
         "{reply}"
     );
-    assert!(reply.contains("delta=[+0, +100, -100] UVW_mA=[0, 100, -100]"));
+    assert!(reply.contains("delta=[+0, +100, -100] UVW_mA=[0, 100, -100] sum_mA=0"));
     assert!(!reply.contains("count=") && !reply.contains("avg="));
     let stats = b.run(&mut s, b"adc_stat\r");
     assert!(stats.contains("count=6"));
@@ -1813,6 +2105,9 @@ fn voltage_and_current_modes_require_stop_in_both_directions() {
         "foc_start 22",
         "foc_current 40",
         "foc_align 50",
+        "foc_trial 30",
+        "motor_ident",
+        "pwm_init 7 5",
         "pwm_init",
     ] {
         let cmd = std::format!("{line}\r");
@@ -1849,7 +2144,12 @@ fn voltage_safety_never_waits_for_uart() {
         match reason {
             "AdcRail" => b.sample[2] = 4095,
             "Overcurrent" => b.sample = [3048, 1548, 1548],
-            "PhaseSum" => b.sample = [2200; 3],
+            "PhaseSum" => {
+                b.sample = [2200; 3];
+                b.step(&mut s);
+                b.step(&mut s);
+                assert!(b.active);
+            }
             "Adc" => b.fault = Some("ADC DMA error"),
             "Pwm" => b.duty[0] += 1,
             "Deadline" => b.now += STEP,
@@ -1892,7 +2192,7 @@ fn open_loop_must_pass_settled_sync_check_before_arming() {
             _ => unreachable!(),
         }
         b.now += 1;
-        s.poll(&mut b);
+        b.advance_us(&mut s, 0);
         assert!(b.phases_low(false));
         assert_eq!(b.enables, 0);
         let reply = b.run(&mut s, b"foc_info\r");
@@ -1931,7 +2231,7 @@ fn basic_voltage_commands_need_no_current_configuration() {
             reply.contains("PA0=4095(3.300V) PA3=2048(1.650V) PA4=0(0.000V)"),
             "{reply}"
         );
-        assert!(!reply.contains("delta=") && !reply.contains("mA"));
+        assert!(reply.contains("delta=N/A UVW_mA=N/A sum_mA=N/A (uncalibrated)"));
         assert!(!reply.contains("count=") && !reply.contains("avg="));
         let stats = b.run(&mut s, b"adc_stat\r");
         assert!(stats.contains("count=2 min=[0, 2048, 0] max=[4095, 2048, 4095]"));
@@ -1953,7 +2253,7 @@ fn basic_voltage_commands_need_no_current_configuration() {
         );
         assert!(reply.contains("milli_rpm=12500") && reply.contains("UVW_mA=None"));
         assert!(reply.contains("zero=None") && reply.contains("fault=None"));
-        assert!(b.duty.iter().any(|&v| v > 3240));
+        assert!(reply.contains("voltage_limited=true"));
         assert_eq!(b.scans, 5001);
         assert_eq!(b.sensor.reads, 0);
         for line in [
@@ -2071,4 +2371,1859 @@ fn calibrated_voltage_full_amplitude_keeps_trip_and_does_not_silently_restart() 
         b.run(&mut s, b"foc_info\r")
             .contains("fault=Some(Overcurrent)")
     );
+}
+
+#[test]
+fn pwm_scan_fits_and_line_voltages_are_preserved_until_saturation() {
+    assert_eq!(
+        (MAX_COMPARE, Timing::Khz20.sample_at(), timing::SCAN_COUNTS),
+        (3780, 4212, 984)
+    );
+    for amp in [0, 1000, 2000, 3400, 4000, 4100, 5000] {
+        for angle in 0..field::TURN {
+            let basic = voltage::phases(angle, amp);
+            let (duty, limited) = field::low_side_pwm(basic);
+            let extended = field::extend_low_window(duty);
+            let peak = *basic.iter().max().unwrap();
+            let span = peak - basic.iter().min().unwrap();
+            assert_eq!(limited, span > MAX_COMPARE);
+            if amp <= 4000 {
+                assert!(!limited);
+            }
+            for i in 0..3 {
+                assert!(duty[i] + 4 * Timing::Khz20.counts_per_us() <= Timing::Khz20.sample_at());
+                let j = (i + 1) % 3;
+                assert_eq!(duty[i] - extended[i], duty[j] - extended[j]);
+                assert!(extended[i] >= duty[i].min(PERIOD / 10));
+                if amp <= 2000 {
+                    assert!(
+                        extended[i] + 9 * Timing::Khz20.counts_per_us()
+                            <= Timing::Khz20.sample_at()
+                    );
+                }
+                let original = basic[i] as i32 - basic[j] as i32;
+                let actual = duty[i] as i32 - duty[j] as i32;
+                if limited {
+                    assert!(
+                        (actual * span as i32 - original * MAX_COMPARE as i32).abs() <= span as i32
+                    );
+                } else {
+                    assert_eq!(actual, original);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn voltage_40_preserves_line_voltage_and_reports_real_sum() {
+    for calibrated in [true, false] {
+        let (mut s, mut b) = configured();
+        if !calibrated {
+            b.run(&mut s, b"pwm_init\r");
+        }
+        b.run(&mut s, b"foc_start 5\rfoc_amp 40\r");
+        b.settle(&mut s);
+        for _ in 0..1000 {
+            b.step(&mut s);
+        }
+        assert_eq!(b.duty, field::low_side_pwm(voltage::phases(0, 4000)).0);
+        assert_eq!(b.duty[2], MAX_COMPARE);
+        assert!(
+            b.run(&mut s, b"pwm_info\r")
+                .contains("voltage_limited=false")
+        );
+        b.sample = [2150, 2000, 1998];
+        b.step(&mut s);
+        let n = b.scans;
+        let reply = b.run(&mut s, b"adc_read\r");
+        assert!(reply.contains(if calibrated {
+            "delta=[+102, -48, -50] UVW_mA=[102, -48, -50] sum_mA=4"
+        } else {
+            "delta=N/A UVW_mA=N/A sum_mA=N/A (uncalibrated)"
+        }));
+        assert_eq!(n, b.scans);
+    }
+}
+
+#[test]
+fn i2c_read_validates_arguments_and_decodes_as5600_during_voltage_drive() {
+    let (mut s, mut b) = voltage_running();
+    for args in [
+        "0 54 12 2",
+        "1 128 0 1",
+        "1 54 256 1",
+        "1 54 0 0",
+        "1 54 0 33",
+        "1 54 12 2 extra",
+    ] {
+        assert!(
+            b.run(&mut s, std::format!("i2c_read {args}\r").as_bytes())
+                .contains("error:")
+        );
+    }
+    assert!(b.sensor.writes.is_empty());
+    b.sensor.raw = 1024;
+    b.sensor.angle = 2048;
+    let reply = b.run(&mut s, b"i2c_read 1 0x36 0X0C 2\r");
+    assert!(reply.contains("I2C1: 04 00\r\nAS5600 RAW_ANGLE=1024 90.000 deg"));
+    assert_eq!(b.sensor.writes, [0x6c, 0x0c, 0x6d]);
+    assert!(
+        b.run(&mut s, b"i2c_read 1 54 14 2\r")
+            .contains("ANGLE=2048 180.000 deg")
+    );
+    b.sensor.only_address = Some(0x36);
+    assert!(b.run(&mut s, b"i2c_read 1 55 0 1\r").contains("Nack"));
+    assert!(
+        b.run(&mut s, b"i2c_read 1 54 32 32\r")
+            .contains("3D 3E 3F\r\n")
+    );
+    b.sensor.stalled = true;
+    b.feed(&mut s, b"i2c_read 1 54 12 2\r");
+    let scans = b.scans;
+    for _ in 0..16 {
+        b.step(&mut s);
+    }
+    assert_eq!(b.scans, scans + 16);
+    assert!(b.run(&mut s, b"").contains("Timeout"));
+    assert!(b.active);
+    b.feed(&mut s, b"i2c_read 1 54 12 2\r\x03");
+    assert!(b.phases_low(false));
+}
+
+#[test]
+fn current_i2c_reads_share_control_transfer_and_keep_pwm_checks() {
+    let (mut s, mut b) = running();
+    b.sensor.raw = 1024;
+    b.sensor.angle = 3072;
+    for _ in 0..4 {
+        b.step(&mut s);
+    }
+    let reads = b.sensor.reads;
+    assert!(
+        b.run(&mut s, b"i2c_read 1 54 11 3\r")
+            .contains("I2C1: 20 04 00")
+    );
+    assert!(
+        b.run(&mut s, b"i2c_read 1 54 12 2\r")
+            .contains("RAW_ANGLE=1024")
+    );
+    assert!(b.run(&mut s, b"i2c_read 1 55 12 2\r").contains("error:"));
+    assert_eq!(reads, b.sensor.reads);
+    b.feed(&mut s, b"i2c_read 1 54 14 2\r");
+    for _ in 0..4 {
+        b.step(&mut s);
+    }
+    assert!(b.run(&mut s, b"").contains("ANGLE=3072 270.000 deg"));
+    assert_eq!(reads + 5, b.sensor.reads);
+    assert!(b.active);
+    b.duty[0] += 1;
+    b.current_step(&mut s);
+    assert!(b.phases_low(false));
+}
+
+// PWM 比較値に比例する三相電流と、4095→0 をまたぐ機械角を模擬する。
+fn diagnose(fault: &str) -> String {
+    let (mut s, mut b) = configured();
+    if fault == "uncalibrated" {
+        b.run(&mut s, b"pwm_init 7\r");
+    }
+    b.run(&mut s, b"foc_start 5 40\r");
+    b.settle(&mut s);
+    for _ in 0..4500 {
+        b.step(&mut s);
+    }
+    if fault == "missing" {
+        b.sensor.only_address = Some(0x37);
+    }
+    match fault {
+        "magnet" => b.sensor.status = 0x13, // ML=1 でも MD=0 は未検出
+        "strong" => b.sensor.status = 0x2b,
+        "timeout" => b.sensor.stalled = true,
+        _ => {}
+    }
+    b.output.clear();
+    b.feed(&mut s, b"foc_diag\r");
+    let scans = b.scans;
+    for tick in 0..7200 {
+        let mean = b.duty.iter().sum::<u32>() as i32 / 3;
+        let mut ma = b.duty.map(|p| (p as i32 - mean) * 160 / 2160);
+        let mut travel = tick * 4096 / 48000;
+        match fault {
+            "reverse" => travel = -travel,
+            "stall" => travel = 0,
+            "swap" => ma.swap(1, 2),
+            "cyclic" => ma.rotate_left(1),
+            "slip" if (1600..3600).contains(&tick) => travel += 160,
+            "invert" => ma[1] = -ma[1] / 2, // 既存の PhaseSum 遮断値未満
+            "sum" => ma[0] += 50,
+            "weak" => ma = [0; 3],
+            "stuck" => ma[1] = 0,
+            _ => {}
+        }
+        b.sample = ma.map(|i| (2048 + i) as u16);
+        b.sensor.raw = (4000 + travel) as u16 & 4095;
+        b.step(&mut s);
+    }
+    assert_eq!(b.scans - scans, 7200);
+    assert!(b.active);
+    assert!(s.report.is_none());
+    assert!(!b.output.contains("overflow"));
+    // MockBoard は送信 1 バイトを 1 文字に保存するため UTF-8 に戻す。
+    String::from_utf8(b.run(&mut s, b"").chars().map(|c| c as u8).collect()).unwrap()
+}
+
+#[test]
+fn diag_measures_one_electrical_turn_at_five_rpm() {
+    let summary = diagnose("ok");
+    for expected in [
+        "Motor diagnostics",
+        "Window           : 1714 ms",
+        "Target RPM       : 5.00",
+        "Actual RPM       : 4.99",
+        "Encoder          : OK",
+        "Rotation         : CW",
+        "Direction        : OK",
+        "Phase U p-p      : 320 mA",
+        "Phase sequence   : OK",
+        "Phase balance    : OK",
+        "Current polarity : OK",
+        "Current sum      : OK",
+        "Result           : PASS",
+    ] {
+        assert!(summary.contains(expected), "{expected}\n{summary}");
+    }
+}
+
+#[test]
+fn diag_rejects_motion_sensor_and_wiring_faults_and_marks_unknowns() {
+    for (fault, line) in [
+        ("missing", "I2C1             : NG (Nack)"),
+        ("timeout", "I2C1             : NG (Timeout)"),
+        ("magnet", "Encoder          : NG (magnet not detected)"),
+        ("strong", "Encoder          : NG (magnet too strong)"),
+        ("reverse", "Direction        : NG"),
+        ("stall", "Speed            : NG"),
+        ("swap", "Phase sequence   : NG"),
+        ("cyclic", "Sensor order     : NG"),
+        ("slip", "PWM / angle      : NG"),
+        ("invert", "Current polarity : NG"),
+        ("sum", "Current sum      : NG"),
+        ("stuck", "Waveform         : NG"),
+        ("weak", "Current polarity : 判定不能"),
+        ("uncalibrated", "Current sum      : 判定不能"),
+    ] {
+        let summary = diagnose(fault);
+        assert!(summary.contains(line), "{fault}\n{summary}");
+        if fault == "uncalibrated" || fault == "weak" {
+            assert!(summary.contains("Result           : 判定不能"), "{summary}");
+        } else {
+            assert!(summary.contains("Result           : FAIL"), "{summary}");
+        }
+        if matches!(fault, "missing" | "timeout" | "magnet" | "strong") {
+            assert!(summary.contains("Actual RPM       : N/A") && !summary.contains("AS5600 raw"));
+            assert_eq!(
+                summary.contains("I2C1             : OK"),
+                matches!(fault, "magnet" | "strong")
+            );
+        }
+        if fault == "invert" {
+            assert!(summary.contains("Polarity U/V/W   : OK / NG / OK"));
+        }
+        if fault == "uncalibrated" {
+            assert!(summary.contains("320 ADC") && !summary.contains(" mA"));
+        }
+    }
+}
+
+#[test]
+fn diag_is_passive_cancellable_and_does_not_bypass_protection() {
+    let (mut s, mut b) = configured();
+    assert!(b.run(&mut s, b"foc_diag\r").contains("error:"));
+    assert!(b.run(&mut s, b"foc_diag 1\r").contains("error:"));
+    assert!(b.phases_low(false));
+    for event in ["stop", "trip"] {
+        b.run(&mut s, b"foc_start 5\r");
+        b.settle(&mut s);
+        b.blocked = true;
+        b.feed(&mut s, b"foc_diag\r");
+        b.sensor.stalled = true;
+        for _ in 0..4450 {
+            b.step(&mut s);
+        }
+        assert!(b.active);
+        if event == "stop" {
+            b.feed(&mut s, b"\x03");
+        } else {
+            b.sample = [3048, 1548, 1548];
+            b.step(&mut s);
+        }
+        assert!(b.phases_low(false));
+        assert!(if event == "trip" {
+            matches!(s.report, Some(Reply::CurrentTrace(_)))
+        } else {
+            s.report.is_none()
+        });
+        b.blocked = false;
+        b.drain(&mut s);
+        b.sensor.stalled = false;
+        for _ in 0..20 {
+            b.step(&mut s);
+        }
+    }
+    let reply = b.run(&mut s, b"foc_info\r");
+    assert!(reply.contains("fault=Some(Overcurrent)"));
+    assert!(reply.contains("Overcurrent: NG") && reply.contains("Result           : FAIL"));
+}
+
+#[test]
+fn diag_low_speed_times_out_without_guessing_and_defers_output_if_uart_is_full() {
+    let (mut s, mut b) = configured();
+    b.run(&mut s, b"pwm_init 1\rfoc_start 1 10\r");
+    b.settle(&mut s);
+    b.blocked = true;
+    b.feed(&mut s, b"foc_diag\r");
+    // 残り 128 バイト。既存の送信データを保持し、診断の整形だけを先送りする。
+    while s.tx.len < TX_LEN - 128 {
+        s.tx.write_str("x").unwrap();
+    }
+    let scans = b.scans;
+    for tick in 0..45_000 {
+        b.sensor.raw = (tick * 4096 / 240_000) as u16;
+        b.sample = b.duty.map(|d| (d / 3 + 1024) as u16);
+        b.step(&mut s);
+    }
+    assert_eq!(b.scans, scans + 45_000);
+    assert!(b.active && s.report.is_some());
+    assert_eq!(s.tx.len, TX_LEN - 128);
+    b.blocked = false;
+    for _ in 0..200 {
+        b.step(&mut s);
+    }
+    assert!(b.active && s.report.is_none());
+    assert_eq!(s.uart.tx_overflows, 0);
+    let summary = String::from_utf8(b.output.chars().map(|c| c as u8).collect()).unwrap();
+    assert!(summary.contains("Window           : 10000 ms"));
+    assert!(summary.contains("Phase sequence   : 判定不能"));
+    assert!(summary.contains("Result           : 判定不能"));
+    assert!(b.run(&mut s, b"adc_stat\r").contains("count=45200 "));
+}
+
+#[test]
+fn diag_weak_magnet_keeps_angle_and_rpm_at_fifty_rpm() {
+    let (mut s, mut b) = configured();
+    b.sensor.status = 0x33;
+    b.run(&mut s, b"foc_start 50\rfoc_amp 20\r");
+    b.settle(&mut s);
+    for _ in 0..8100 {
+        b.step(&mut s);
+    }
+    b.sensor.raw = 4000;
+    assert!(
+        b.run(&mut s, b"i2c_read 1 0x36 0x0B 3\r")
+            .contains("I2C1: 33 0F A0")
+    );
+    b.feed(&mut s, b"foc_diag\r");
+    let reads = b.sensor.reads;
+    for tick in 0..4400 {
+        let mean = b.duty.iter().sum::<u32>() as i32 / 3;
+        b.sample = b
+            .duty
+            .map(|p| (2048 + (p as i32 - mean) * 160 / 1080) as u16);
+        b.sensor.raw = (4000 + tick * 4096 / 4800) as u16 & 4095;
+        b.step(&mut s);
+    }
+    let summary = b.run(&mut s, b"");
+    assert!(b.active && b.sensor.reads - reads >= 200 * 3);
+    for expected in [
+        "I2C1             : OK",
+        "Encoder          : WARN (weak magnet, STATUS=0x33",
+        "AS5600 raw       : ",
+        "Rotation         : CW",
+        "Speed            : OK",
+        "Result           : WARN",
+    ] {
+        assert!(summary.contains(expected), "{expected}\n{summary}");
+    }
+    let rpm: f32 = summary
+        .lines()
+        .find_map(|line| line.strip_prefix("Actual RPM       : "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((rpm - 50.0).abs() < 0.05, "{summary}");
+}
+
+#[test]
+fn weak_magnet_still_blocks_alignment_and_stops_current_foc() {
+    let (mut s, mut b) = configured();
+    b.sensor.status = 0x33;
+    b.run(&mut s, b"foc_align 100\r");
+    b.settle(&mut s);
+    assert!(b.phases_low(false) && b.enables == 0);
+    assert!(b.run(&mut s, b"foc_info\r").contains("fault=Some(Magnet)"));
+
+    let (mut s, mut b) = running();
+    b.sensor.status = 0x33;
+    for _ in 0..4 {
+        b.step(&mut s);
+    }
+    assert!(b.phases_low(false));
+    assert!(b.run(&mut s, b"foc_info\r").contains("fault=Some(Magnet)"));
+}
+
+#[test]
+fn diag_estimates_all_uncalibrated_sensor_permutations_and_signs() {
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        for reversed in 0..8 {
+            let (mut s, mut b) = (Shell::new(), MockBoard::default());
+            b.sensor.status = 0x33;
+            b.run(&mut s, b"pwm_init 7\rfoc_start 50\rfoc_amp 40\r");
+            b.settle(&mut s);
+            for _ in 0..8000 {
+                b.step(&mut s);
+            }
+            let mut expected = String::from("Estimated");
+            for (phase, ch) in ["U", "V", "W"].into_iter().zip(order) {
+                let sign = if reversed & (1 << ch) == 0 { "+" } else { "-" };
+                expected.push_str(&std::format!(" {phase}=CS{}({sign})", ch + 1));
+            }
+            b.feed(&mut s, b"foc_diag\r");
+            let scans = b.scans;
+            for tick in 0..4400 {
+                // 共通モードが変化する PWM。CS ごとにゼロ点と感度を変え、微小な雑音を加える。
+                let total = b.duty.iter().sum::<u32>() as i32;
+                for (p, ch) in order.into_iter().enumerate() {
+                    let phase = 3 * b.duty[p] as i32 - total;
+                    let value = phase / [31, 53, 69][ch];
+                    let sign = if reversed & (1 << ch) == 0 { 1 } else { -1 };
+                    b.sample[ch] = ([1250, 2050, 2750][ch] + value * sign + tick % 5 - 2) as u16;
+                }
+                b.sensor.raw = (4000 + tick * 4096 / 4800) as u16 & 4095;
+                b.step(&mut s);
+            }
+            assert!(b.active && s.report.is_none());
+            assert_eq!(b.scans, scans + 4400);
+            let reply = b.run(&mut s, b"");
+            assert!(reply.contains(&expected), "{expected}\n{reply}");
+            assert!(
+                reply.contains("Confidence U/V/W : 100% / 100% / 100%"),
+                "{reply}"
+            );
+            assert!(reply.contains("Encoder          : WARN"));
+            assert!(b.run(&mut s, b"adc_read\r").contains("UVW_mA=N/A"));
+            assert!(b.run(&mut s, b"foc_info\r").contains("zero=None"));
+            assert!(b.active);
+        }
+    }
+}
+
+#[test]
+fn diag_rejects_ambiguous_duplicate_and_invalid_uncalibrated_inputs() {
+    for fault in ["tie", "duplicate", "rail", "flat", "zero pwm"] {
+        let (mut s, mut b) = (Shell::new(), MockBoard::default());
+        b.sensor.status = 0x20;
+        b.run(&mut s, b"pwm_init 7\rfoc_start 50 20\r");
+        if fault == "zero pwm" {
+            b.run(&mut s, b"foc_amp 0\r");
+        }
+        b.settle(&mut s);
+        for _ in 0..8000 {
+            b.step(&mut s);
+        }
+        b.feed(&mut s, b"foc_diag\r");
+        for tick in 0..4400 {
+            let [u, v, w] = b.duty.map(|x| (x as i32 - 2700) / 8);
+            let delta = match fault {
+                // 線間波形は 2 相に対する相関の絶対値が等しい。
+                "tie" => [u - v, v - w, w - u],
+                "duplicate" => [u, u, w],
+                "rail" => [u, -2048, w],
+                "flat" => [u, 0, w],
+                _ => [u, v, w],
+            };
+            b.sample = delta.map(|x| (2048 + x) as u16);
+            b.sensor.raw = (tick * 4096 / 4800) as u16;
+            b.step(&mut s);
+        }
+        assert!(b.active && s.report.is_none());
+        let reply = b.run(&mut s, b"");
+        assert!(!reply.contains("U=CS"), "{fault}\n{reply}");
+        let confidence = if matches!(fault, "tie" | "duplicate") {
+            "LOW"
+        } else {
+            "N/A"
+        };
+        assert!(
+            reply.contains(&std::format!("Confidence       : {confidence}")),
+            "{fault}\n{reply}"
+        );
+    }
+}
+
+#[test]
+fn weak_means_from_reported_measurements_keep_zero_and_never_arm_next_phase() {
+    // 提示された min/max/avg と最終値を再現する合成系列。
+    for (cmd, zero, delta, expected) in [
+        (
+            "0.5",
+            [2017, 2018, 2019],
+            [
+                [-6, 2, -1, 0, -1, 0, 0, 0],
+                [1, -4, -4, -4, -4, -4, -3, -5],
+                [-5, 2, 1, 0, 0, 0, 0, 0],
+            ],
+            "[-750, -3375, -250]",
+        ),
+        (
+            "1.0",
+            [2017, 2019, 2019],
+            [
+                [2, -2, -1, -1, -1, -1, -1, -7],
+                [2, -1, -1, -1, -1, 0, 0, -5],
+                [10, -2, 1, 1, 1, 1, 0, 0],
+            ],
+            "[-1500, -875, 1500]",
+        ),
+    ] {
+        let mut s = Shell::new();
+        let mut b = MockBoard {
+            sample: zero,
+            ..MockBoard::default()
+        };
+        b.run(&mut s, b"pwm_init 7 20\rcurrent_config 150 150 150 300\r");
+        b.zero(&mut s);
+        b.run(&mut s, std::format!("current_test {cmd}\r").as_bytes());
+        b.settle(&mut s);
+        for (n, _) in delta[0].iter().enumerate() {
+            b.sample = core::array::from_fn(|i| (i32::from(zero[i]) + delta[i][n]) as u16);
+            b.step(&mut s);
+        }
+        b.now += SECOND;
+        let r = b.run(&mut s, b"foc_info\rfoc_trial 30\r");
+        assert!(r.contains("WARN TestSignal") && r.contains(expected), "{r}");
+        assert!(r.contains("zero=Some(") && r.contains("pass current_test first"));
+        assert!(b.phases_low(false) && b.enables == 1);
+    }
+}
+
+#[test]
+fn ti_current_matrix_uses_original_inputs_and_keeps_both_trip_checks() {
+    assert_eq!(current::drv8316_ma([1000, -500, -500]), [1017, -449, -507]);
+    assert_eq!(current::drv8316_ma([-1000, 500, 500]), [-1017, 449, 507]);
+    for delta in [[990, -495, -495], [-120, -881, 1001]] {
+        let (mut s, mut b) = running();
+        b.sample = delta.map(|v| (2048 + v) as u16);
+        b.current_step(&mut s);
+        assert!(b.phases_low(false));
+        assert!(b.run(&mut s, b"foc_info\r").contains("Some(Overcurrent)"));
+    }
+}
+
+impl MockBoard {
+    fn advance_us(&mut self, s: &mut Shell, us: u64) {
+        self.now += (SECOND / 1_000_000) * us;
+        for _ in 0..20 {
+            s.poll(self);
+        }
+    }
+}
+
+fn verified(timing: Timing) -> (Shell, MockBoard) {
+    let (mut s, mut b) = configured();
+    let khz = timing.pwm_hz() / 1000;
+    let r = b.run(
+        &mut s,
+        std::format!("pwm_init 7 {khz}\radc_sync_test\rcurrent_config 150 150 150 300\r")
+            .as_bytes(),
+    );
+    assert!(
+        r.contains("ADC sync OK") && b.timing == timing && b.phases_low(false),
+        "{r}"
+    );
+    b.zero(&mut s);
+    let r = b.run(&mut s, b"current_test 0.5\r");
+    assert!(r.contains(&std::format!("edge_ns={}", 5000 / khz)), "{r}");
+    let us = 1_000_000 / u64::from(timing.sample_hz());
+    for phase in 0..3 {
+        if phase != 0 {
+            b.advance_us(&mut s, 50000);
+        }
+        b.settle(&mut s);
+        assert!(b.active && b.duty[phase] == 2727);
+        b.sample = [2042; 3];
+        b.sample[phase] = 2060;
+        for _ in 0..2000 / us {
+            b.advance_us(&mut s, us);
+        }
+        assert!(b.phases_low(false));
+        b.sample = [2048; 3];
+    }
+    let r = b.run(&mut s, b"foc_info\rfoc_trial 30\r");
+    assert!(
+        r.contains("Current test OK")
+            && r.contains("wiring_ok=true aligned=false")
+            && r.contains("run foc_align first"),
+        "{r}"
+    );
+    b.sensor.raw = 3500;
+    b.run(&mut s, b"foc_align 100\r");
+    b.settle(&mut s);
+    for tick in 1..=2502 {
+        let progress = (tick - 1000_i32).clamp(0, 1000);
+        b.sensor.raw = (3500 + 585 * progress / 1000) as u16;
+        let theta = core::f64::consts::TAU * f64::from(progress) / 1000.0;
+        b.sample = [0, 1, 2].map(|i| {
+            (2048.0
+                + 18.6 * f64::from(tick.min(1000)) / 1000.0
+                    * (theta - core::f64::consts::TAU * f64::from(i) / 3.0).cos())
+            .round() as u16
+        });
+        for _ in 0..5 {
+            b.advance_us(&mut s, 200);
+        }
+    }
+    let r = b.run(&mut s, b"foc_info\r");
+    assert!(r.contains("aligned=true") && b.phases_low(false), "{r}");
+    b.sample = [2048; 3];
+    (s, b)
+}
+
+#[test]
+fn three_rates_same_pulse_and_bidirectional_trials_with_encoder_wrap() {
+    for timing in [Timing::Khz5, Timing::Khz10, Timing::Khz20] {
+        let (mut s, mut b) = verified(timing);
+        for sign in [1, -1] {
+            b.run(&mut s, std::format!("foc_trial {}\r", sign * 30).as_bytes());
+            b.settle(&mut s);
+            assert!(b.active);
+            let start = i32::from(b.sensor.raw);
+            for ms in 1..=2000 {
+                b.sensor.raw = (start + sign * ms / 2).rem_euclid(4096) as u16;
+                let theta =
+                    core::f64::consts::TAU * f64::from(i32::from(b.sensor.raw) - 4085) * 7.0
+                        / 4096.0;
+                b.sample = [0, 1, 2].map(|i| {
+                    (2048.0
+                        - 5.58
+                            * f64::from(sign)
+                            * (theta - core::f64::consts::TAU * f64::from(i) / 3.0).sin())
+                    .round() as u16
+                });
+                for _ in 0..5 {
+                    b.advance_us(&mut s, 200);
+                }
+                if ms == 200 {
+                    let r = b.run(&mut s, b"foc_info\r");
+                    assert!(
+                        r.contains("corrected_mA=Some")
+                            && r.contains(&std::format!("ref_dq_mA=[0, {}]", sign * 30)),
+                        "{r}"
+                    );
+                }
+            }
+            let r = b.run(&mut s, b"");
+            assert!(
+                b.phases_low(false)
+                    && r.contains("Trial complete")
+                    && r.contains(&std::format!("peak_rpm={}", sign * 7)),
+                "{r}"
+            );
+            b.sample = [2048; 3];
+        }
+    }
+}
+
+#[test]
+fn trial_stops_on_abnormal_feedback_and_emergency() {
+    for fault in [
+        "Overspeed",
+        "Reverse",
+        "Stall",
+        "Magnet",
+        "Overcurrent",
+        "ADC DMA error",
+        "^C",
+    ] {
+        let (mut s, mut b) = verified(Timing::Khz5);
+        if fault == "Magnet" {
+            b.sensor.status = 0x33;
+        }
+        let mut r = b.run(&mut s, b"foc_trial 30\r");
+        b.settle(&mut s);
+        if fault == "Magnet" {
+            assert!(b.phases_low(false));
+        }
+        b.sample = [2048, 2053, 2043];
+        match fault {
+            "Overspeed" => b.sensor.raw = 50,
+            "Reverse" => b.sensor.raw -= 12,
+            "Overcurrent" => b.sample = [2104, 2020, 2020],
+            "ADC DMA error" => b.fault = Some("ADC DMA error"),
+            "^C" => b.rx = Some(Ok(3)),
+            _ => {}
+        }
+        for _ in 0..2600 {
+            b.advance_us(&mut s, 200);
+            if !b.active {
+                break;
+            }
+        }
+        r += &b.run(&mut s, b"foc_info\r");
+        assert!(b.phases_low(false) && r.contains(fault), "{fault} {r}");
+    }
+}
+
+#[test]
+fn ident_records_bipolar_voltage_and_only_prints_after_all_pulses() {
+    let (mut s, mut b) = configured();
+    b.sensor.raw = 4094;
+    b.sensor.status = 0x33;
+    b.feed(&mut s, b"motor_ident 8970\r\n");
+    let watermark = b.output.len();
+    for _ in 0..32000 {
+        if !s.motor.identifying() {
+            break;
+        }
+        assert_eq!(b.output.len(), watermark);
+        b.sensor.raw = if b.en { 1 } else { 4094 };
+        let step = if b.active { b.duty[0] as i32 - 2700 } else { 0 };
+        b.sample = [step * 2, -step, -step].map(|v| (2048 + v) as u16);
+        b.advance_us(&mut s, 50);
+    }
+    assert!(b.phases_low(false) && !s.motor.identifying());
+    assert_eq!(b.enables, 24, "{}", b.output);
+    assert_eq!(b.timing, Timing::Khz20);
+    b.blocked = true;
+    for _ in 0..1000 {
+        s.poll(&mut b);
+    }
+    assert_eq!(s.uart.tx_overflows, 0);
+    b.blocked = false;
+    for _ in 0..50000 {
+        s.poll(&mut b);
+        if s.tx.len == 0 && s.report.is_none() {
+            break;
+        }
+    }
+    assert!(b.output.contains("WARN AS5600 weak magnet") && b.output.ends_with(PROMPT));
+    let mut lines = b.output.lines().skip_while(|r| !r.starts_with("time_us,"));
+    assert_eq!(
+        lines.next(),
+        Some(
+            "time_us,pwm_hz,vbus_mV,duty_u,duty_v,duty_w,adc_u,adc_v,adc_w,iu_mA,iv_mA,iw_mA,angle_raw,u_step_mV,sum_mA,warning"
+        )
+    );
+    let mut last = 0;
+    for (hz, n, us) in [(5000, 5, 400), (10000, 5, 400), (20000, 8, 250)] {
+        for step in [14, -14, 27, -27, 41, -41, 54, -54] {
+            for i in 0..3 + 2 * n {
+                let line = lines.next().unwrap();
+                let row: std::vec::Vec<i32> = line
+                    .strip_suffix(",-")
+                    .unwrap()
+                    .split(',')
+                    .map(|v| v.parse().unwrap())
+                    .collect();
+                assert!(row[0] > last);
+                if i > 0 {
+                    assert_eq!(row[0] - last, us);
+                }
+                last = row[0];
+                let d: i32 = if (3..3 + n).contains(&i) { step } else { 0 };
+                assert_eq!(
+                    &row[1..],
+                    &[
+                        hz,
+                        8970,
+                        2700 + d,
+                        2700,
+                        2700,
+                        2048 + 2 * d,
+                        2048 - d,
+                        2048 - d,
+                        2 * d,
+                        -d,
+                        -d,
+                        1,
+                        (d * 8970 + d.signum() * 2700) / 5400,
+                        0
+                    ]
+                );
+            }
+        }
+    }
+    assert_eq!(lines.next(), Some(PROMPT));
+    assert!(b.run(&mut s, b"foc_info\r").contains("zero=Some("));
+}
+
+#[test]
+fn ident_rejects_uncalibrated_and_aborts_even_when_uart_is_blocked() {
+    let mut s = Shell::new();
+    let mut b = MockBoard::default();
+    assert!(
+        b.run(
+            &mut s,
+            b"pwm_init 7 10\rcurrent_config 150 150 150 300\rmotor_ident\r"
+        )
+        .contains("current_zero first")
+    );
+    assert!(b.phases_low(false));
+    for fault in [
+        "^C",
+        "cancelled",
+        "Overcurrent",
+        "ADC DMA error",
+        "PhaseSum",
+        "Motion",
+        "Magnet",
+        "I2c",
+        "Deadline",
+        "Pwm",
+        "ZeroDrift",
+    ] {
+        let (mut s, mut b) = configured();
+        b.blocked = true;
+        b.feed(&mut s, b"motor_ident\r");
+        if fault == "ZeroDrift" {
+            b.sample = [2248, 1948, 1948];
+        }
+        for _ in 0..130 {
+            b.advance_us(&mut s, 50);
+        }
+        if fault != "ZeroDrift" {
+            assert!(b.active && b.duty[0] > 2700);
+        }
+        match fault {
+            "^C" => b.rx = Some(Ok(3)),
+            "cancelled" => b.feed(&mut s, b"foc_stop\r"),
+            "Overcurrent" => b.sample = [3048, 1548, 1548],
+            "PhaseSum" => b.sample = [2048, 2448, 2048],
+            "Motion" => b.sensor.raw = 9,
+            "Magnet" => b.sensor.status = 0,
+            "I2c" => b.sensor.nack = true,
+            "ADC DMA error" => b.fault = Some("ADC DMA error"),
+            "Deadline" => b.now += SECOND / 1000,
+            "Pwm" => b.duty[0] += 1,
+            _ => {}
+        }
+        for _ in 0..30 {
+            b.advance_us(&mut s, 50);
+        }
+        assert!(b.phases_low(false) && b.timing == Timing::Khz20, "{fault}");
+        b.blocked = false;
+        let r = b.run(&mut s, b"foc_info\r");
+        assert!(r.contains(fault), "{fault} {r}");
+        if matches!(fault, "^C" | "cancelled") {
+            assert!(!r.contains("time_us,"));
+            continue;
+        }
+        assert!(
+            r.contains("zero=None") && r.contains("Ident partial") && r.contains("time_us,pwm_hz"),
+            "{fault} {r}"
+        );
+        match fault {
+            "PhaseSum" => {
+                assert!(
+                    r.contains("stage=Step")
+                        && r.contains(
+                            "pwm_hz=5000 compare_UVW=[2714, 2700, 2700] u_step_mV=23 rows=4"
+                        )
+                );
+                assert!(r.contains("ADC=[2048, 2448, 2048] UVW_mA=[0, 400, 0] sum_mA=400"));
+                assert!(r.contains(",2048,2448,2048,0,400,0,0,23,400,STOP_PhaseSum"));
+            }
+            "ADC DMA error" => assert!(r.contains("rows=3") && r.contains("Fault ADC=N/A")),
+            "ZeroDrift" => assert!(
+                r.contains("stage=Preflight")
+                    && r.contains(",0,0,0,2248,1948,1948,200,-100,-100,0,0,0,STOP_ZeroDrift")
+            ),
+            "Overcurrent" => {
+                assert!(r.contains(",3048,1548,1548,1000,-500,-500,0,23,0,STOP_Overcurrent"))
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn ident_checks_neutral_pwm_baseline_before_applying_the_step() {
+    let (mut s, mut b) = configured();
+    b.feed(&mut s, b"motor_ident\r");
+    b.advance_us(&mut s, 0);
+    b.settle(&mut s);
+    assert!(b.pwm_ok([2700; 3]));
+    b.sample = [2248, 1948, 1948];
+    for _ in 0..30 {
+        b.advance_us(&mut s, 50);
+        assert!(b.duty == [2700; 3] || b.phases_low(false));
+    }
+    assert!(b.phases_low(false));
+    let r = b.run(&mut s, b"foc_info\r");
+    assert!(r.contains("ZeroDrift") && r.contains("zero=None"));
+}
+
+#[test]
+fn open_loop_always_uses_twenty_khz_after_diagnostic_rates() {
+    for (khz, timeout) in [(5, 250), (10, 150), (20, 100)] {
+        let (mut s, mut b) = configured();
+        let r = b.run(
+            &mut s,
+            std::format!("pwm_init 7 {khz}\rfoc_start 20 20\r").as_bytes(),
+        );
+        assert!(r.contains(&std::format!("timeout_us={timeout}")));
+        assert_eq!(b.timing, Timing::Khz20);
+        b.settle(&mut s);
+        for _ in 0..1000 {
+            b.advance_us(&mut s, 100);
+        }
+        assert!(b.active && b.duty.iter().all(|&v| v <= MAX_COMPARE));
+        let r = b.run(&mut s, b"adc_stat\rfoc_stop\rpwm_init 7 15\r");
+        assert!(r.contains("count=400 ") && r.contains("error:"));
+        assert!(b.phases_low(false));
+        assert_eq!(b.timing, Timing::Khz20);
+    }
+}
+
+// PWM 比較値を三相電圧に戻し、RL・逆起電力・慣性・粘性摩擦を積分する。
+// 定数は回帰試験用の仮定。実測済みのモーター定数ではない。
+#[derive(Default)]
+struct Rotor {
+    position: f64,
+    speed: f64,
+    amps: [f64; 3],
+    dead_counts: u32,
+}
+
+impl Rotor {
+    fn run(&mut self, s: &mut Shell, b: &mut MockBoard, ms: usize) {
+        self.run_with_resistance(s, b, ms, 2.0);
+    }
+
+    fn run_with_resistance(&mut self, s: &mut Shell, b: &mut MockBoard, ms: usize, ohms: f64) {
+        use core::f64::consts::TAU;
+        const DT: f64 = 0.0001;
+        for _ in 0..ms * 10 {
+            let neutral = f64::from(b.duty.iter().sum::<u32>()) / 3.0;
+            let span = b.duty.iter().max().unwrap() - b.duty.iter().min().unwrap();
+            let scale = f64::from(span.saturating_sub(self.dead_counts)) / f64::from(span.max(1));
+            let mut torque = 0.0;
+            for (i, a) in self.amps.iter_mut().enumerate() {
+                let v = 9.0 * scale * (f64::from(b.duty[i]) - neutral) / 5400.0;
+                let k = -0.05 * (7.0 * self.position - TAU * i as f64 / 3.0).sin();
+                if b.active {
+                    *a += (v - ohms * *a - k * self.speed) * DT / 0.002;
+                } else {
+                    *a = 0.0;
+                }
+                torque += k * *a;
+                b.sample[i] = (2048.0 + *a * 0.150 * 4095.0 / 3.3).round() as u16;
+            }
+            self.speed += (torque - 0.00015 * self.speed) * DT / 0.00001;
+            self.position += self.speed * DT;
+            b.sensor.raw = (151.0 - self.position * 4096.0 / TAU)
+                .round()
+                .rem_euclid(4096.0) as u16;
+            b.advance_us(s, 100);
+        }
+    }
+}
+
+fn voltage_start_for_handoff() -> (Shell, MockBoard) {
+    let (mut s, mut b) = (
+        Shell::new(),
+        MockBoard {
+            sample: [2048; 3],
+            ..MockBoard::default()
+        },
+    );
+    b.sensor.status = 0x33;
+    b.run(
+        &mut s,
+        b"experiment on\rpwm_init\rcurrent_config 150 150 150 300\r",
+    );
+    b.zero(&mut s);
+    b.run(&mut s, b"foc_start 20\r");
+    b.settle(&mut s);
+    (s, b)
+}
+
+#[test]
+fn voltage_to_current_keeps_running_and_uses_the_starting_field() {
+    let (mut s, mut b) = voltage_start_for_handoff();
+    // 20% の静止磁界で 300 mA 未満となる模擬負荷。センサーは逆方向。
+    let mut rotor = Rotor::default();
+    rotor.run_with_resistance(&mut s, &mut b, 1800, 8.0);
+    assert!(b.active && rotor.speed > 1.0, "{}", b.output);
+    let before = b.run(&mut s, b"foc_info\r");
+    assert!(
+        before.contains("FOC OpenLoop enabled=true")
+            && before.contains("offset_cdeg=Some(")
+            && before.contains("pwm_Hz=20000 current_Hz=4000"),
+        "{before}"
+    );
+    let (en, arms, duty) = (b.en_rises, b.enables, b.duty);
+    let start = b.run(&mut s, b"foc_current 100\r");
+    assert!(!start.contains("error:"), "{start}");
+    assert!(b.pwm_ok(duty));
+    b.current_step(&mut s);
+    assert!(b.pwm_ok(duty));
+    let r = b.run(&mut s, b"foc_info\r");
+    assert!(
+        r.contains("FOC Current enabled=true")
+            && r.contains("pwm_Hz=20000 current_Hz=2000")
+            && r.contains("direction=-1")
+            && r.contains("aligned=true"),
+        "{r}"
+    );
+    let offset = r
+        .split("offset_cdeg=Some(")
+        .nth(1)
+        .unwrap()
+        .split(')')
+        .next()
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    let expected = field::cdeg((-151 * 7 * 48_i32).rem_euclid(field::TURN));
+    assert!((offset - expected).abs() < 500, "{r}");
+    rotor.run_with_resistance(&mut s, &mut b, 1000, 8.0);
+    assert!(b.active && rotor.speed > 1.0, "{}", b.output);
+    assert_eq!((b.en_rises, b.enables), (en, arms));
+    rotor.run_with_resistance(&mut s, &mut b, 1000, 8.0);
+    let r = b.run(&mut s, b"foc_info\r");
+    assert!(
+        b.active && r.contains("target_mA=100 ref_dq_mA=[0, 100]") && r.contains("aligned=true"),
+        "{r}"
+    );
+    b.run(&mut s, b"foc_current -100\r");
+    rotor.run_with_resistance(&mut s, &mut b, 1000, 8.0);
+    assert!(b.active && rotor.speed < -1.0, "{}", b.output);
+    assert_eq!((b.en_rises, b.enables), (en, arms));
+    b.run(&mut s, b"foc_stop\r");
+    assert!(b.phases_low(false));
+}
+
+#[test]
+fn handoff_needs_static_and_live_angles_and_keeps_logging_and_stop() {
+    for case in [
+        "no base", "magnet", "nack", "trip", "stop", "ctrl-c", "blend",
+    ] {
+        let (mut s, mut b) = voltage_start_for_handoff();
+        if case == "no base" {
+            b.sensor.status = 0x13;
+        }
+        for tick in 0..6400 {
+            b.sensor.raw = if tick < 4000 {
+                if tick % 2 == 0 { 4095 } else { 1 }
+            } else {
+                300
+            };
+            b.step(&mut s);
+        }
+        assert!(b.active);
+        b.sensor.status = if case == "magnet" { 0x13 } else { 0x33 };
+        b.sensor.nack = case == "nack";
+        let mut prior = b.duty;
+        let mut r = b.run(&mut s, b"foc_current 100\r");
+        if case == "no base" {
+            assert!(r.contains("no starting angle") && b.active, "{r}");
+            continue;
+        }
+        if matches!(case, "magnet" | "nack") {
+            r += &b.run(&mut s, b"foc_info\r");
+            assert!(
+                b.phases_low(false)
+                    && r.contains("offset_cdeg=None")
+                    && !r.contains("FOC Current enabled=true"),
+                "{case} {r}"
+            );
+            continue;
+        }
+        b.current_step(&mut s);
+        assert!(b.pwm_ok(prior));
+        match case {
+            "trip" => {
+                b.sample = [2104, 2020, 2020];
+                b.current_step(&mut s);
+                assert!(b.active);
+                assert!(
+                    b.run(&mut s, b"foc_stop\r")
+                        .contains("Current trace Overcurrent")
+                );
+            }
+            "stop" => b.feed(&mut s, b"foc_stop\r"),
+            "ctrl-c" => b.feed(&mut s, b"\x03"),
+            "blend" => {
+                for _ in 0..40 {
+                    b.current_step(&mut s);
+                    for (v, last) in b.duty.into_iter().zip(prior) {
+                        assert!(v.abs_diff(last) < 45, "{prior:?} -> {:?}", b.duty);
+                    }
+                    prior = b.duty;
+                }
+                assert!(b.active && b.duty.iter().all(|&v| v <= MAX_COMPARE));
+                let span = b.duty.iter().max().unwrap() - b.duty.iter().min().unwrap();
+                assert!(span > PERIOD / 5 && span <= PERIOD * 35 / 100, "{prior:?}");
+                continue;
+            }
+            _ => unreachable!(),
+        }
+        assert!(b.phases_low(false));
+    }
+}
+
+#[test]
+fn experiment_current_drives_free_rotor_both_ways_from_pwm_feedback() {
+    for khz in [5, 10, 20] {
+        let mut s = Shell::new();
+        let mut b = MockBoard {
+            sample: [2048; 3],
+            ..MockBoard::default()
+        };
+        b.sensor.status = 0x33;
+        let mut motor = Rotor {
+            position: 0.27,
+            dead_counts: 14,
+            ..Rotor::default()
+        };
+        b.run(
+            &mut s,
+            std::format!("experiment on\rpwm_init 7 {khz}\rcurrent_config 150 150 150 300\r")
+                .as_bytes(),
+        );
+        b.zero(&mut s);
+        // 実機で配線確認済み。リセット後の配線テストや再校正を挟まない。
+        let begin = b.run(&mut s, b"foc_align\r");
+        assert!(begin.contains("Align 150 mA"), "{begin}");
+        motor.run(&mut s, &mut b, 2700);
+        let report = b.run(&mut s, b"foc_info\r");
+        assert!(
+            report.contains("aligned=true")
+                && report.contains("direction=-1")
+                && report.contains("limit_bp=2000")
+                && begin.contains("WARN AS5600"),
+            "{report}"
+        );
+        assert!(
+            b.phases_low(false) && report.contains("Aligned, outputs disabled"),
+            "{report}"
+        );
+        assert!(!report.contains("Tracking"), "{report}");
+        for sign in [1, -1] {
+            let before = motor.position;
+            let start = b.run(
+                &mut s,
+                std::format!("foc_current {}\r", sign * 30).as_bytes(),
+            );
+            assert!(!start.contains("WARN AS5600"));
+            motor.run(&mut s, &mut b, 1000);
+            let report = b.run(&mut s, b"foc_info\r");
+            assert!(
+                b.active && report.contains("FOC Current enabled=true"),
+                "{report}"
+            );
+            assert!(motor.speed * f64::from(sign) > 0.1, "{report}");
+            motor.run(&mut s, &mut b, 1300);
+            let report = b.run(&mut s, b"foc_info\r");
+            assert!(
+                b.active
+                    && report.contains("FOC Current enabled=true")
+                    && !report.contains("Trial complete"),
+                "{report}"
+            );
+            assert!(
+                (motor.position - before) * f64::from(sign) > 0.5,
+                "{report}"
+            );
+        }
+    }
+}
+
+#[test]
+fn experiment_defaults_ramp_and_allow_explicit_overrides() {
+    let (mut s, mut b) = (Shell::new(), MockBoard::default());
+    let r = b.run(&mut s, b"experiment on\rpwm_init\rfoc_info\r");
+    assert!(b.phases_low(false) && b.timing == Timing::Khz20);
+    assert!(
+        r.contains("kp=1000 ki=20000 limit_bp=2000 pwm_Hz=20000"),
+        "{r}"
+    );
+    assert!(b.run(&mut s, b"foc_start 20\r").contains("target_amp=20%"));
+    b.settle(&mut s);
+    assert!(b.pwm_ok([2700; 3]));
+    for amp in [1000, 2000] {
+        for _ in 0..2000 {
+            b.step(&mut s);
+        }
+        assert!(b.pwm_ok(field::extend_low_window(voltage::phases(0, amp))));
+    }
+    b.run(
+        &mut s,
+        b"foc_stop\rpwm_init 7 10\rcurrent_pi 500 6000\rfoc_limit 8\r",
+    );
+    let r = b.run(&mut s, b"experiment on\rfoc_info\rfoc_start 20 3\r");
+    assert!(
+        r.contains("kp=500 ki=6000 limit_bp=800 pwm_Hz=10000") && r.contains("target_amp=3%"),
+        "{r}"
+    );
+    let r = b.run(
+        &mut s,
+        b"foc_stop\rexperiment off\rpwm_init\rfoc_info\rfoc_start 20\r",
+    );
+    assert!(
+        r.contains("kp=200 ki=2000 limit_bp=200 pwm_Hz=20000") && r.contains("target_amp=2%"),
+        "{r}"
+    );
+}
+
+#[test]
+fn phase_sum_uses_corrected_consecutive_samples_and_keeps_overcurrent_log() {
+    for trip in [[2104, 2020, 2020], [2103, 2021, 2020]] {
+        let (mut s, mut b) = voltage_start_for_handoff();
+        // 補正前 81 mA、補正後 65 mA は 75 mA 以内。連続判定を解除する。
+        for _ in 0..5 {
+            b.sample = [2023, 2048, 2088];
+            b.step(&mut s);
+        }
+        // 補正前 70 mA、補正後 84 mA。2 回で戻れば記録しない。
+        for _ in 0..2 {
+            b.sample = [2085, 2048, 2024];
+            b.step(&mut s);
+            b.step(&mut s);
+            b.sample = [2023, 2048, 2088];
+            b.step(&mut s);
+        }
+        assert!(b.active);
+        // 一方は補正前、他方は補正後だけ 300 mA 以上。
+        b.sample = trip;
+        b.step(&mut s);
+        assert!(b.active);
+        let r = b.run(&mut s, b"foc_stop\r");
+        assert!(
+            r.contains("Current trace Overcurrent")
+                && r.contains("scans=3 ")
+                && !r.contains("PhaseSum"),
+            "{r}"
+        );
+    }
+}
+
+#[test]
+fn measured_phase_sum_records_history_without_interrupting_voltage_to_current() {
+    let (mut s, mut b) = voltage_start_for_handoff();
+    b.run(&mut s, b"foc_amp 10\r");
+    for n in 0..6400 {
+        b.sensor.raw = if n < 4000 { 3900 } else { 300 };
+        b.step(&mut s);
+    }
+    let mut duties = std::vec::Vec::new();
+    for i in 0..33 {
+        duties.push(b.duty);
+        b.sample = if i < 30 {
+            [2048, 2048 + i, 2048 - i]
+        } else {
+            [2085, 2046, 2047]
+        };
+        b.step(&mut s);
+    }
+    let r = b.run(&mut s, b"adc_read\r");
+    assert!(
+        r.contains("UVW_mA=[199, -11, -5] sum_mA=183")
+            && r.contains("corrected_mA=[199, -3, -4] corrected_sum_mA=192"),
+        "{r}"
+    );
+    let starts = b.en_rises;
+    b.run(&mut s, b"foc_current 100\r");
+    for _ in 0..300 {
+        b.step(&mut s);
+    }
+    let r = b.run(&mut s, b"foc_info\r");
+    assert!(
+        b.active
+            && b.en_rises == starts
+            && r.contains("FOC Current enabled=true")
+            && !r.contains("Current trace")
+            && !r.contains("PhaseSum"),
+        "{r}"
+    );
+    b.blocked = true;
+    b.feed(&mut s, b"foc_stop\r");
+    for _ in 0..100 {
+        s.poll(&mut b);
+    }
+    assert!(b.phases_low(false) && s.uart.tx_overflows == 0);
+    b.blocked = false;
+    let report = b.run(&mut s, b"");
+    assert!(
+        report.contains("Current trace PhaseSum pwm_Hz=20000 trigger_cnt=4212"),
+        "{report}"
+    );
+    let rows: std::vec::Vec<_> = report
+        .lines()
+        .skip_while(|l| !l.starts_with("index,"))
+        .skip(1)
+        .take_while(|l| l.contains(','))
+        .collect();
+    assert_eq!(rows.len(), 33, "{report}");
+    let mut previous = 0;
+    for (i, row) in rows.iter().enumerate() {
+        let fields: std::vec::Vec<_> = row.split(',').collect();
+        assert_eq!(fields.len(), 19);
+        assert_eq!(fields[0].parse::<i32>().unwrap(), i as i32 - 32);
+        let time = fields[1].parse::<u64>().unwrap();
+        if i > 0 {
+            assert_eq!(time - previous, 250);
+        }
+        previous = time;
+        assert_eq!(fields[2], "5196");
+        assert!(fields[3].parse::<u32>().unwrap() >= 972);
+        assert_eq!(fields[4], "V");
+        assert_eq!(
+            fields[6].parse::<usize>().unwrap(),
+            if i < 30 { 2048 + i } else { 2046 }
+        );
+        for k in 0..3 {
+            assert_eq!(fields[16 + k].parse::<u32>().unwrap(), duties[i][k]);
+        }
+    }
+    assert!(rows[32].contains(",2085,2046,2047,199,-11,-5,183,199,-3,-4,192,"));
+    assert!(report.ends_with(PROMPT));
+}
+
+#[test]
+fn incomplete_or_stale_dma_data_never_reaches_feedback() {
+    let valid = [2085, 2046, 2047];
+    assert_eq!(decode_adc_dma(valid, 0), Some([2085, 2046, 2047]));
+    assert_eq!(decode_adc_dma(valid, 1), None);
+    for i in 0..3 {
+        let mut partial = valid;
+        partial[i] = u32::MAX;
+        assert_eq!(decode_adc_dma(partial, 0), None);
+    }
+    let (mut s, mut b) = voltage_start_for_handoff();
+    let mut status = b.sync_status().unwrap();
+    status.remaining = 1;
+    b.sync_override = Some(status);
+    b.step(&mut s);
+    assert!(b.phases_low(false));
+    assert!(b.run(&mut s, b"").contains("ADC sync flags mismatch"));
+}
+
+#[test]
+fn corrected_sum_alone_triggers_a_trace_on_the_third_scan() {
+    let (mut s, mut b) = voltage_start_for_handoff();
+    // 補正前 70 mA、補正後 84 mA。
+    b.sample = [2085, 2048, 2024];
+    for _ in 0..3 {
+        b.step(&mut s);
+    }
+    assert!(b.active);
+    let r = b.run(&mut s, b"\x03");
+    assert!(
+        b.phases_low(false)
+            && r.contains("Current trace PhaseSum")
+            && r.contains(",70,200,12,-128,84,"),
+        "{r}"
+    );
+}
+
+#[test]
+fn continuous_current_holds_target_above_300_rpm_changes_sign_and_stops_on_request() {
+    for stop in [b"foc_stop\r".as_slice(), b"foc_current 0\r", b"\x03"] {
+        let (mut s, mut b) = verified(Timing::Khz20);
+        b.sensor.status = 0x33;
+        // 連続運転中に AS5600 通信の時刻カウンター下位 32 bit をまたぐ。
+        b.now = (1_u64 << 32) - TICKS_PER_SECOND;
+        let reply = b.run(&mut s, b"experiment on\rfoc_current 100\r");
+        assert!(!reply.contains("2 s max"));
+        b.settle(&mut s);
+        let starts = (b.en_rises, b.enables);
+        for (target, delta) in [(100, 24), (-350, -24)] {
+            if target < 0 {
+                let r = b.run(&mut s, b"foc_current -350\r");
+                assert!(r.contains("Iq=-350 mA"), "{r}");
+                b.sample = [2104, 2020, 2020];
+            }
+            // 最初の 1 秒は 73 rpm、以降は正逆それぞれ約 352 rpm。
+            for ms in 0..3500 {
+                let step = if ms < 1000 && target > 0 { 5 } else { delta };
+                b.sensor.raw = (i32::from(b.sensor.raw) + step).rem_euclid(4096) as u16;
+                for _ in 0..4 {
+                    b.step(&mut s);
+                }
+                assert!(b.active, "{}", b.output);
+            }
+            let r = b.run(&mut s, b"foc_info\r");
+            assert!(
+                r.contains(&std::format!("target_mA={target} ref_dq_mA=[0, {target}]"))
+                    && r.contains("fault=None")
+                    && !r.contains("Trial complete"),
+                "{r}"
+            );
+            assert_eq!((b.en_rises, b.enables), starts);
+        }
+        let mut r = b.run(&mut s, stop);
+        assert!(b.phases_low(false));
+        r += &b.run(&mut s, b"foc_info\r");
+        assert!(
+            r.contains("Overcurrent scans=")
+                && r.contains("zero=Some([2048, 2048, 2048])")
+                && r.contains("aligned=true")
+                && !r.contains("error:"),
+            "{r}"
+        );
+    }
+}
+
+#[test]
+fn twenty_khz_adc_spans_three_pwm_cycles_inside_one_control_step() {
+    let (mut s, mut b) = voltage_start_for_handoff();
+    for tick in 0..6400 {
+        b.sensor.raw = if tick < 4000 { 0 } else { 300 };
+        b.step(&mut s);
+    }
+    let us = SECOND / 1_000_000;
+    let period = 50 * us;
+    let mut due = b.now;
+    let en = (b.en_rises, b.enables);
+    b.trigger_ticks = Some(std::vec::Vec::new());
+    for current in [false, true] {
+        if current {
+            b.run(&mut s, b"foc_current 100\r");
+            due = b.now;
+        }
+        // 制御開始を PWM 一周期分ずらし、CH3 の直前・直後を含む全位相を試す。
+        for delay in 0..period {
+            let step = if current { CURRENT_STEP } else { STEP };
+            due += step;
+            b.now = due + delay;
+            b.trigger_ticks.as_mut().unwrap().clear();
+            for _ in 0..20 {
+                s.poll(&mut b);
+            }
+            let edges = b.trigger_ticks.as_ref().unwrap();
+            assert_eq!(edges.len(), 3);
+            assert_eq!(edges[0] % period, 39 * us);
+            assert_eq!(edges[1] - edges[0], period);
+            assert_eq!(edges[2] - edges[1], period);
+            assert!(b.now + 50 * us <= due + step);
+            assert!(b.active && (b.en_rises, b.enables) == en);
+        }
+        let mode = if current {
+            "FOC Current"
+        } else {
+            "FOC OpenLoop"
+        };
+        let r = b.run(&mut s, b"foc_info\r");
+        assert!(
+            r.contains(mode)
+                && r.contains(if current {
+                    "pwm_Hz=20000 current_Hz=2000"
+                } else {
+                    "pwm_Hz=20000 current_Hz=4000"
+                }),
+            "{r}"
+        );
+    }
+}
+
+#[test]
+fn current_foc_uses_twenty_khz_after_diagnostic_rates() {
+    for timing in [Timing::Khz5, Timing::Khz10] {
+        let (mut s, mut b) = verified(timing);
+        b.run(&mut s, b"experiment on\rfoc_current 100\r");
+        b.settle(&mut s);
+        assert_eq!(b.timing, Timing::Khz20);
+        let before = b.scans;
+        b.current_step(&mut s);
+        assert!(b.active);
+        assert_eq!(b.scans, before + 3);
+    }
+}
+
+#[test]
+fn three_pwm_triggers_supply_phase_medians_to_pi_and_log_individual_spikes() {
+    let (mut s, mut b) = verified(Timing::Khz20);
+    b.run(&mut s, b"experiment on\rfoc_current 100\r");
+    b.settle(&mut s);
+    let initial = b.scans;
+    for i in 0..3 {
+        let mut scans = [[2048; 3]; 3];
+        scans[i] = [2104, 2020, 2020];
+        b.scan_sequence = Some(scans);
+        b.current_step(&mut s);
+        let r = b.run(&mut s, b"foc_info\radc_read\r");
+        assert!(
+            b.active && r.contains("] dq_mA=[0, 0]") && r.contains("UVW_mA=[0, 0, 0]"),
+            "{r}"
+        );
+    }
+    assert_eq!(b.scans, initial + 9);
+    b.scan_sequence = Some([[2104, 2048, 2048], [2048, 2104, 2048], [2048, 2048, 2104]]);
+    b.current_step(&mut s);
+    assert!(b.active && b.run(&mut s, b"adc_read\r").contains("UVW_mA=[0, 0, 0]"));
+    let r = b.run(&mut s, b"foc_current 0\r");
+    assert!(
+        b.phases_low(false) && r.contains("Overcurrent scans=6 "),
+        "{r}"
+    );
+}
+
+#[test]
+fn two_of_three_over_threshold_and_persistent_sum_do_not_block_handoff() {
+    let (mut s, mut b) = voltage_start_for_handoff();
+    let starts = (b.en_rises, b.enables);
+    b.scan_sequence = Some([[2104, 2048, 2048], [2048; 3], [2104, 2048, 2048]]);
+    for tick in 0..6400 {
+        b.sensor.raw = if tick < 4000 { 0 } else { 300 };
+        b.step(&mut s);
+    }
+    b.run(&mut s, b"foc_current 100\r");
+    for _ in 0..500 {
+        b.step(&mut s);
+    }
+    let r = b.run(&mut s, b"foc_info\r");
+    assert!(
+        b.active && r.contains("FOC Current enabled=true") && r.contains("ref_dq_mA=[0, 100]"),
+        "{r}"
+    );
+    assert_eq!((b.en_rises, b.enables), starts);
+    let r = b.run(&mut s, b"foc_stop\r");
+    assert!(
+        b.phases_low(false)
+            && r.contains("Overcurrent scans=13300 ")
+            && r.contains("PhaseSum")
+            && !r.contains("error:"),
+        "{r}"
+    );
+}
+
+#[test]
+fn experimental_current_logs_imbalance_and_overcurrent_and_keeps_other_stops() {
+    for fault in [
+        "Overcurrent",
+        "AdcRail",
+        "ADC DMA error",
+        "Magnet",
+        "I2c",
+        "Pwm",
+        "^C",
+        "foc_stop",
+        "PhaseSum",
+    ] {
+        let (mut s, mut b) = verified(Timing::Khz20);
+        b.sensor.status = 0x33;
+        b.run(&mut s, b"experiment on\rfoc_current 30\r");
+        b.settle(&mut s);
+        assert!(b.active);
+        let mut reply = String::new();
+        match fault {
+            "Overcurrent" => b.sample = [2104, 2020, 2020],
+            "AdcRail" => b.sample[0] = 4095,
+            "ADC DMA error" => b.fault = Some("ADC DMA error"),
+            "Pwm" => b.duty[1] += 1,
+            "Magnet" => b.sensor.status = 0x13,
+            "I2c" => b.sensor.nack = true,
+            "^C" => b.rx = Some(Ok(3)),
+            "foc_stop" => reply = b.run(&mut s, b"foc_stop\r"),
+            "PhaseSum" => {
+                b.sample = [2054; 3];
+                b.current_step(&mut s);
+                b.sample = [2048; 3];
+                b.current_step(&mut s);
+                b.sample = [2054; 3];
+                b.current_step(&mut s);
+                b.current_step(&mut s);
+                assert!(b.active);
+            }
+            _ => unreachable!(),
+        }
+        b.current_step(&mut s);
+        if matches!(fault, "Magnet" | "I2c") {
+            for _ in 0..4 {
+                b.advance_us(&mut s, 200);
+            }
+        }
+        if matches!(fault, "PhaseSum" | "Overcurrent") {
+            assert!(b.active);
+            reply += &b.run(&mut s, b"foc_stop\r");
+            assert!(
+                reply.contains(&std::format!("Current trace {fault}")) && !reply.contains("error:"),
+                "{reply}"
+            );
+        }
+        assert!(b.phases_low(false), "{fault}");
+        reply += &b.run(&mut s, b"foc_info\r");
+        assert!(reply.contains(fault), "{fault} {reply}");
+    }
+}
+
+#[test]
+fn experiment_zero_rejects_sustained_noise_and_does_not_grant_wiring() {
+    let (mut s, mut b) = configured();
+    for sustained in [true, false] {
+        b.run(&mut s, b"experiment on\rcurrent_zero\r");
+        b.sample = [2048; 3];
+        b.settle(&mut s);
+        for i in 1..64 {
+            b.sample[0] = if i == 4 {
+                2095
+            } else if sustained && i % 2 == 1 {
+                2062
+            } else {
+                2048
+            };
+            b.advance_us(&mut s, 1000);
+        }
+        let r = b.run(&mut s, b"foc_info\rfoc_current 30\r");
+        assert!(
+            b.phases_low(false) && r.contains("current_zero count=64"),
+            "{r}"
+        );
+        if sustained {
+            assert!(r.contains("UnstableZero") && r.contains("zero=None"), "{r}");
+        } else {
+            assert!(
+                r.contains("outliers=1")
+                    && r.contains("zero=Some([2048, 2048, 2048])")
+                    && r.contains("wiring_ok=false")
+                    && r.contains("run foc_align first"),
+                "{r}"
+            );
+        }
+    }
+    let r = b.run(&mut s, b"experiment off\rfoc_info\r");
+    assert!(r.contains("zero=None"));
+}
+
+#[test]
+fn experiment_wiring_requires_consistent_polarity_at_low_current() {
+    for (gain, expected) in [
+        ("150 -150 150", "Current test OK"),
+        ("150 150 150", "TestWiring"),
+    ] {
+        let (mut s, mut b) = configured();
+        b.run(
+            &mut s,
+            std::format!("experiment on\rpwm_init 7 5\rcurrent_config {gain} 300\r").as_bytes(),
+        );
+        b.zero(&mut s);
+        b.run(&mut s, b"current_test 1.0\r");
+        for p in 0..3 {
+            if p != 0 {
+                b.advance_us(&mut s, 50000);
+            }
+            b.settle(&mut s);
+            b.sample = core::array::from_fn(|i| {
+                let d = if i == p { 4 } else { -2 };
+                (2048 + if i == 1 { -d } else { d }) as u16
+            });
+            for _ in 0..5 {
+                b.advance_us(&mut s, 400);
+            }
+            b.sample = [2048; 3];
+        }
+        let r = b.run(&mut s, b"foc_info\r");
+        assert!(
+            r.contains(expected) && r.contains("Estimated U=CS1(+) V=CS2(-) W=CS3(+)"),
+            "{r}"
+        );
+        assert!(b.phases_low(false));
+    }
+}
+
+#[test]
+fn zero_and_noise_samples_include_the_triggering_scan_after_shutdown() {
+    let (mut s, mut b) = configured();
+    b.run(&mut s, b"current_zero\r");
+    b.settle(&mut s);
+    b.sample = [2082, 2038, 2050];
+    b.advance_us(&mut s, 1000);
+    assert!(b.phases_low(false));
+    let r = b.run(&mut s, b"");
+    assert!(r.contains("UnstableZero") && r.contains("current_zero count=2"));
+    assert!(r.contains("CS1 min=2048 max=2082 avg=2065.000 std=17.000 pp=34"));
+    assert!(r.contains("CS3 min=2048 max=2050 avg=2049.000"));
+    b.run(&mut s, b"adc_noise_test\r");
+    b.settle(&mut s);
+    for i in 1..64 {
+        b.sample = [if i % 2 == 0 { 2082 } else { 2014 }, 2038, 2050];
+        b.advance_us(&mut s, 1000);
+    }
+    assert!(b.phases_low(false) && b.enables == 0);
+    let r = b.run(&mut s, b"foc_info\r");
+    assert!(
+        r.contains("adc_noise_test count=64")
+            && r.contains("avg=2048.000 std=34.000 pp=68")
+            && r.contains("zero=None")
+    );
+}
+
+#[test]
+fn experiment_ident_keeps_phase_sum_then_trips_on_overcurrent() {
+    let (mut s, mut b) = configured();
+    b.run(&mut s, b"experiment on\r");
+    b.feed(&mut s, b"motor_ident 9000\r");
+    for _ in 0..130 {
+        b.advance_us(&mut s, 50);
+    }
+    b.sample = [2048, 2448, 2048];
+    for _ in 0..25 {
+        b.advance_us(&mut s, 50);
+    }
+    assert!(b.active);
+    b.sample = [3048, 1548, 1548];
+    for _ in 0..8 {
+        b.advance_us(&mut s, 50);
+    }
+    assert!(b.phases_low(false));
+    let r = b.run(&mut s, b"");
+    assert!(
+        r.contains("WARN PhaseSum") && r.contains("400,PhaseSum") && r.contains("STOP_Overcurrent"),
+        "{r}"
+    );
+}
+
+const REAL_ZERO: [u16; 3] = [2015, 2019, 2022];
+
+fn preflight_test() -> (Shell, MockBoard) {
+    let mut s = Shell::new();
+    let mut b = MockBoard {
+        sample: REAL_ZERO,
+        ..MockBoard::default()
+    };
+    b.sensor.status = 0x33;
+    b.run(
+        &mut s,
+        b"experiment on\rpwm_init 7 5\rcurrent_config 150 150 150 300\r",
+    );
+    b.zero(&mut s);
+    b.run(&mut s, b"current_test 1.0\r");
+    b.now += EN_SETTLE_TICKS;
+    (s, b)
+}
+
+#[test]
+fn median_start_ignores_one_spike_but_overcurrent_always_stops() {
+    for spike in 0..8 {
+        for amplitude in [22, 56] {
+            let (mut s, mut b) = preflight_test();
+            let scans = b.scans;
+            for (i, noise) in [-4, 2, 3, -1, 0, 4, -3, 1].into_iter().enumerate() {
+                assert!(!b.active && b.en);
+                b.sample = REAL_ZERO.map(|v| (i32::from(v) + noise) as u16);
+                if i == spike {
+                    b.sample[0] = REAL_ZERO[0] + amplitude;
+                }
+                s.poll(&mut b);
+                assert_eq!(b.scans, scans + i + 1);
+                if i == spike && amplitude == 56 {
+                    assert!(b.phases_low(false) && b.enables == 0);
+                    let r = b.run(&mut s, b"foc_info\r");
+                    assert!(r.contains("Overcurrent") && r.contains("zero=None"), "{r}");
+                    break;
+                }
+                assert_eq!(b.active, i == 7);
+                // 実機の 5 kHz での比較一致間隔を模擬。
+                b.now += SECOND / 5000;
+            }
+            if amplitude == 22 {
+                let r = b.run(&mut s, b"foc_stop\rfoc_info\r");
+                assert!(
+                    r.contains("zero=Some([2015, 2019, 2022])") && r.contains("fault=None"),
+                    "{r}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sustained_zero_drift_reports_the_median_and_preserves_verified_wiring() {
+    let (mut s, mut b) = verified(Timing::Khz5);
+    b.sample = REAL_ZERO;
+    b.zero(&mut s);
+    let r = b.run(&mut s, b"experiment on\rfoc_limit 8\rfoc_align 100\r");
+    assert!(!r.contains("current_test first"));
+    let enables = b.enables;
+    b.now += EN_SETTLE_TICKS;
+    for delta in [0, 8, 8, 9, 9, 10, 10, 7] {
+        b.sample = [2015, 2019 + delta, 2022];
+        for _ in 0..20 {
+            let before = b.scans;
+            s.poll(&mut b);
+            if b.scans > before {
+                break;
+            }
+        }
+        b.now += SECOND / 5000;
+    }
+    assert!(b.phases_low(false) && b.enables == enables);
+    let r = b.run(&mut s, b"foc_info\r");
+    assert!(
+        r.contains("ZeroDrift") && r.contains("foc_align stage=PhasesLow"),
+        "{r}"
+    );
+    assert!(
+        r.contains("count=8 zero=[2015, 2019, 2022] median_adc=[2015.0, 2027.5, 2022.0]"),
+        "{r}"
+    );
+    assert!(
+        r.contains("median_mA=[0, 46, 0] limit_mA=37 (trip/8) exceeded=V"),
+        "{r}"
+    );
+    assert!(
+        r.contains("wiring_ok=true") && r.contains("zero=None"),
+        "{r}"
+    );
+    b.sample = REAL_ZERO;
+    b.run(&mut s, b"current_config 150 150 150 300\r");
+    b.zero(&mut s);
+    let r = b.run(&mut s, b"foc_info\rfoc_align 100\r");
+    assert!(
+        r.contains("wiring_ok=true") && !r.contains("current_test first"),
+        "{r}"
+    );
+    b.settle(&mut s);
+    assert!(b.active);
+    b.run(&mut s, b"foc_stop\rcurrent_config -150 150 150 300\r");
+    b.zero(&mut s);
+    let r = b.run(&mut s, b"foc_info\rfoc_align 100\r");
+    assert!(r.contains("wiring_ok=false") && !r.contains("current_test first"));
+}
+
+#[test]
+fn stop_and_adc_fault_interrupt_preflight_before_pwm() {
+    for reason in ["^C", "foc_stop", "ADC DMA error", "AdcRail"] {
+        let (mut s, mut b) = preflight_test();
+        if reason == "foc_stop" {
+            b.now -= 1;
+            b.feed(&mut s, b"foc_stop");
+            b.now += 1;
+        }
+        for _ in 0..4 {
+            s.poll(&mut b);
+        }
+        assert!(b.sync_only_ok(true));
+        let mut r = String::new();
+        match reason {
+            "^C" => b.rx = Some(Ok(3)),
+            "foc_stop" => r = b.run(&mut s, b"\r"),
+            "ADC DMA error" => b.fault = Some("ADC DMA error"),
+            "AdcRail" => b.sample[0] = 4095,
+            _ => unreachable!(),
+        }
+        s.poll(&mut b);
+        r += &b.run(&mut s, b"");
+        assert!(b.phases_low(false) && r.contains(reason), "{r}");
+        assert_eq!(b.enables, 0);
+    }
 }

@@ -65,6 +65,7 @@ pub enum AdcReport {
         delta: [i32; 3],
         ma: Option<[i32; 3]>,
     },
+    Corrected([i32; 3]),
     Stats(AdcStats),
     Average(AdcStats),
 }
@@ -75,6 +76,9 @@ impl AdcReport {
             Self::Sample { raw, zero, ma } => {
                 print_sample(out, ["PA0", " PA3", " PA4"], *raw)?;
                 let Some(zero) = zero else {
+                    out.write_str(
+                        "CS1/CS2/CS3 delta=N/A UVW_mA=N/A sum_mA=N/A (uncalibrated)\r\n",
+                    )?;
                     return Ok(true);
                 };
                 *self = Self::Converted {
@@ -88,10 +92,24 @@ impl AdcReport {
             } => {
                 write!(out, "CS1/CS2/CS3 delta=[{a:+}, {b:+}, {c:+}] ")?;
                 if let Some(values) = ma {
-                    write!(out, "UVW_mA={values:?}\r\n")?;
+                    write!(
+                        out,
+                        "UVW_mA={values:?} sum_mA={}\r\n",
+                        values.iter().sum::<i32>()
+                    )?;
+                    *self = Self::Corrected(*values);
                 } else {
-                    out.write_str("UVW_mA=N/A (AdcRail)\r\n")?;
+                    out.write_str("UVW_mA=N/A (AdcRail) sum_mA=N/A\r\n")?;
+                    return Ok(true);
                 }
+            }
+            Self::Corrected(values) => {
+                let corrected = crate::current::drv8316_ma(*values);
+                write!(
+                    out,
+                    "corrected_mA={corrected:?} corrected_sum_mA={}\r\n",
+                    corrected.iter().sum::<i32>()
+                )?;
                 return Ok(true);
             }
             Self::Stats(stats) => {

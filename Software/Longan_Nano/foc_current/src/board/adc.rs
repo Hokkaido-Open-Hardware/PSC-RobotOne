@@ -3,7 +3,7 @@
 use super::{APB2EN, RCU, pwm, ticks};
 use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
-use foc_current::{AdcSyncStatus, SYSCLK_HZ, TICKS_PER_SECOND};
+use foc_current::{AdcSyncStatus, SYSCLK_HZ, TICKS_PER_SECOND, Timing};
 
 const ADC0: usize = 0x4001_2400;
 const STAT: *mut u32 = ADC0 as *mut u32;
@@ -33,6 +33,10 @@ const TICKS_PER_US: u64 = TICKS_PER_SECOND / 1_000_000;
 
 // DMA 転送先は固定アドレス。次のトリガーまで上書きされない。
 static mut RESULTS: [u32; 3] = [0; 3];
+const SAMPT1: *mut u32 = (ADC0 + 0x10) as *mut u32;
+const RSQ0: *mut u32 = (ADC0 + 0x2c) as *mut u32;
+const RSQ2: *mut u32 = (ADC0 + 0x34) as *mut u32;
+const UVW: u32 = (3 << 5) | (4 << 10);
 
 pub(super) struct Adc {
     pub(super) sync: Option<AdcSyncStatus>,
@@ -57,10 +61,7 @@ impl Adc {
         const PINS: u32 = 0xf | (0xf << 12) | (0xf << 16);
         const CTL0: *mut u32 = (ADC0 + 0x04) as *mut u32;
         const SCAN: u32 = 1 << 8;
-        const SAMPT1: *mut u32 = (ADC0 + 0x10) as *mut u32;
         const SAMPLE_28_5: u32 = 0b011;
-        const RSQ0: *mut u32 = (ADC0 + 0x2c) as *mut u32;
-        const RSQ2: *mut u32 = (ADC0 + 0x34) as *mut u32;
         const RDATA: usize = ADC0 + 0x4c;
         const RSTCLB: u32 = 1 << 3;
         const CLB: u32 = 1 << 2;
@@ -79,7 +80,8 @@ impl Adc {
             write_volatile(CTL0, SCAN);
             write_volatile(SAMPT1, SAMPLE_28_5 * (1 | (1 << 9) | (1 << 12)));
             write_volatile(RSQ0, 2 << 20);
-            write_volatile(RSQ2, (3 << 5) | (4 << 10));
+            // CH3 の立ち上がりごとに必ず U/V/W の 1 組だけ変換する。
+            write_volatile(RSQ2, UVW);
 
             write_volatile(CH0CTL, 0);
             write_volatile(CH0PADDR, RDATA as u32);
@@ -103,20 +105,25 @@ impl Adc {
         self.fault.map_or(Ok(()), Err)
     }
 
-    pub(super) fn read(&mut self, sync_pwm: bool) -> Result<[u16; 3], &'static str> {
+    pub(super) fn read(
+        &mut self,
+        sync_pwm: bool,
+        timing: Timing,
+        mut receive: impl FnMut(),
+    ) -> Result<[u16; 3], &'static str> {
         const SWRCST: u32 = 1 << 22;
-        const TIMEOUT_US: u32 = 100;
-        // 3ch は約 9.1 µs。DMA が途中で止まった場合も次の 50 µs 周期を待たない。
-        const AFTER_COMPARE: u64 = 20 * TICKS_PER_US;
+        let timeout_us = if sync_pwm { timing.timeout_us() } else { 100 };
+        let after_compare = 20 * TICKS_PER_US;
 
         self.sync = None;
         self.check_ready()?;
         let start = ticks();
         // 時刻カウンター停止時も待ち続けない。CH3 の Low 待ちも同じ期限に含める。
-        let mut remaining = TIMEOUT_US * (SYSCLK_HZ / 1_000_000);
+        let mut remaining = timeout_us * (SYSCLK_HZ / 1_000_000);
         let mut expired = || {
+            receive();
             remaining = remaining.saturating_sub(1);
-            remaining == 0 || ticks().wrapping_sub(start) >= u64::from(TIMEOUT_US) * TICKS_PER_US
+            remaining == 0 || ticks().wrapping_sub(start) >= u64::from(timeout_us) * TICKS_PER_US
         };
         unsafe {
             // ADCON だけを再度 1 に書くと変換を開始するため、同期時には
@@ -125,14 +132,19 @@ impl Adc {
                 write_volatile(CTL1, SYNC);
                 pwm::clear_compare();
             }
-            // 1 回のトリガーにつき 3 ワード。次の周期で結果が上書きされないよう
-            // 非循環 DMA を先頭から設定し、過去の完了・エラーフラグをクリアする。
+            // 非循環 DMA を 3 ワードずつ再設定。次の組は次の CH3 で取得する。
             write_volatile(CH0CTL, WORDS | MEMORY_INC);
+            // 前回値や書き残しが有効な ADC 値として通らないようにする。
+            let dest = &raw mut RESULTS;
+            write_volatile(dest, [u32::MAX; 3]);
             write_volatile(CH0MADDR, (&raw mut RESULTS) as u32);
             write_volatile(CH0CNT, 3);
             write_volatile(INTC, GIFC0);
             write_volatile(STAT, 0);
+            asm!("fence iorw, iorw");
             write_volatile(CH0CTL, WORDS | MEMORY_INC | CHEN);
+            let mut dma_cnt = 0;
+            let mut dma_ticks = 0;
 
             enum Failure {
                 Window,
@@ -141,7 +153,7 @@ impl Adc {
             }
             let result = (|| {
                 if sync_pwm {
-                    while !pwm::trigger_window() {
+                    while !pwm::trigger_window(timing) {
                         if expired() {
                             return Err(Failure::Window);
                         }
@@ -158,12 +170,16 @@ impl Adc {
                         return Err(Failure::Dma);
                     }
                     if flags & FTFIF0 != 0 {
+                        if sync_pwm {
+                            dma_cnt = pwm::counter();
+                            dma_ticks = ticks();
+                        }
                         return Ok(());
                     }
                     if sync_pwm && pwm::compared() {
                         let now = ticks();
                         let edge = *compared_at.get_or_insert(now);
-                        if now.wrapping_sub(edge) >= AFTER_COMPARE {
+                        if now.wrapping_sub(edge) >= after_compare {
                             return Err(Failure::Timeout);
                         }
                     }
@@ -183,6 +199,8 @@ impl Adc {
                     complete: flags & FTFIF0 != 0,
                     dma_error: flags & ERRIF0 != 0,
                     remaining: read_volatile(CH0CNT),
+                    dma_cnt,
+                    dma_ticks,
                 });
             }
             write_volatile(CH0CTL, WORDS | MEMORY_INC);
@@ -206,8 +224,12 @@ impl Adc {
                 return Err(reason);
             }
             asm!("fence iorw, iorw");
-            let data = read_volatile(&raw const RESULTS);
-            Ok(data.map(|v| (v & 0xfff) as u16))
+            let data = read_volatile(dest);
+            foc_current::decode_adc_dma(data, read_volatile(CH0CNT)).ok_or_else(|| {
+                let reason = "ADC DMA incomplete scan";
+                self.fault = Some(reason);
+                reason
+            })
         }
     }
 }

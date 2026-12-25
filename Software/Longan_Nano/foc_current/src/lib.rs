@@ -3,8 +3,11 @@
 mod adc_stats;
 mod commands;
 mod current;
+mod current_baseline;
 mod field;
 mod foc;
+mod timing;
+pub use timing::Timing;
 #[path = "../../i2c_test/src/i2c.rs"]
 pub mod i2c;
 #[path = "../../foc_basic/src/field.rs"]
@@ -25,6 +28,7 @@ pub const EN_SETTLE_TICKS: u64 = TICKS_PER_SECOND * 5 / 1000;
 const PROMPT: &str = "PSC-MCU> ";
 const LINE_LEN: usize = 96;
 pub const PERIOD: u32 = SYSCLK_HZ / 20_000;
+const MAX_COMPARE: u32 = PERIOD * 70 / 100;
 const TX_LEN: usize = 2048;
 
 /// USART_STAT 下位 4 ビット（ORERR、NERR、FERR、PERR）。
@@ -38,12 +42,21 @@ pub struct AdcSyncStatus {
     pub complete: bool,
     pub dma_error: bool,
     pub remaining: u32,
+    // DMA 完了を検出した時の TIMER3 とシステムタイマー。
+    pub dma_cnt: u16,
+    pub dma_ticks: u64,
 }
 
 impl AdcSyncStatus {
     pub fn valid(self) -> bool {
         self.compared && self.started && self.complete && !self.dma_error && self.remaining == 0
     }
+}
+
+/// ADC0_RDATA の下位 16 bit は右詰め 12 bit。未転送の 0xffff もここで弾く。
+pub fn decode_adc_dma(words: [u32; 3], remaining: u32) -> Option<[u16; 3]> {
+    let raw = words.map(|v| v as u16);
+    (remaining == 0 && raw.iter().all(|v| *v <= 4095)).then_some(raw)
 }
 
 #[derive(Default)]
@@ -79,7 +92,7 @@ pub trait Board {
     fn led(&self) -> bool;
     fn set_led(&mut self, on: bool);
     fn uptime_seconds(&self) -> u64;
-    /// PA0、PA3、PA4 の順に 12 bit の生値を 1 組取得する。
+    /// PA0、PA3、PA4 の順に 12 bit の生値を 1 組取得。PWM 中は毎回次の CH3 を待つ。
     fn read_adc(&mut self) -> Result<[u16; 3], &'static str>;
     /// TIMER3 停止、三相 GPIO Low、EN が指定レベルであることを確認する。
     fn phases_low(&self, en: bool) -> bool;
@@ -89,14 +102,16 @@ pub trait Board {
     fn wait_for_en(&mut self) -> Result<(), &'static str>;
     fn ticks(&self) -> u64;
     fn port(&mut self) -> &mut impl i2c::Port;
-    fn pwm_init(&mut self) -> bool;
+    fn pwm_init(&mut self, timing: Timing) -> bool;
     /// 指定 EN レベルと三相 GPIO Low を維持し、ADC 同期用の CH3 だけを開始する。
     fn start_timer(&mut self, en: bool) -> bool;
     fn sync_only_ok(&self, en: bool) -> bool;
     fn sync_status(&self) -> Option<AdcSyncStatus>;
     fn arm(&mut self) -> bool;
     fn write_phases(&mut self, duty: [u32; 3]);
-    /// 短時間試験・電圧モードで EN、タイマー設定、比較値を読み返す。
+    /// 電流 FOC の比較値を期限内にまとめて反映する。遅れたときは旧値を維持する。
+    fn write_phases_before(&mut self, duty: [u32; 3], previous: [u32; 3], deadline: u64) -> bool;
+    /// 駆動中に EN、タイマー設定、比較値を読み返す。
     fn pwm_ok(&self, duty: [u32; 3]) -> bool;
     fn disable(&mut self);
     fn reboot(&mut self);
@@ -121,16 +136,31 @@ impl Write for Output {
     }
 }
 
+// ヒープを使わず、同時に 1 件だけ保持する応答の領域を診断の集計にも使う。
+#[expect(clippy::large_enum_variant)]
 enum Reply {
     Info(Report),
     Adc(adc_stats::AdcReport),
+    I2c(foc::I2cRead),
+    Diag(foc::Diagnostic),
+    Ident(usize),
+    CurrentTrace(usize),
+    Baseline(&'static str),
 }
 
 impl Reply {
-    fn write_next(&mut self, out: &mut impl Write) -> Result<bool, fmt::Error> {
+    fn write_next(&mut self, motor: &Motor, out: &mut impl Write) -> Result<bool, fmt::Error> {
         match self {
             Self::Info(report) => report.write_next(out),
             Self::Adc(report) => report.write_next(out),
+            Self::I2c(read) => read.write_next(out),
+            Self::Diag(diag) => diag.write_next(out),
+            Self::Ident(line) => motor.write_ident(line, out),
+            Self::CurrentTrace(line) => motor.write_trace(line, out),
+            Self::Baseline(label) => {
+                motor.write_baseline(label, out)?;
+                Ok(true)
+            }
         }
     }
 }
@@ -188,7 +218,18 @@ impl Shell {
                 .unwrap();
             self.tx.write_str(PROMPT).unwrap();
         }
-        if self.tx.len != 0 && board.try_send(self.tx.bytes[self.tx.head]) {
+        // UART エラーによる停止も含め、遮断後にだけ記録を送信する。
+        if let Some(log) = self.motor.pending_log.take() {
+            self.report = Some(match log {
+                foc::Log::PartialIdent => Reply::Ident(0),
+                foc::Log::CurrentTrace => Reply::CurrentTrace(0),
+                foc::Log::Baseline(label) => Reply::Baseline(label),
+            });
+        }
+        if !self.motor.identifying()
+            && self.tx.len != 0
+            && board.try_send(self.tx.bytes[self.tx.head])
+        {
             self.tx.head = (self.tx.head + 1) % TX_LEN;
             self.tx.len -= 1;
         }
@@ -209,7 +250,9 @@ impl Shell {
                 self.invalid = false;
                 self.tx.len = 0;
                 self.tx.write_str("^C\r\nMotor outputs disabled\r\n")?;
-                self.tx.write_str(PROMPT)?;
+                if self.motor.pending_log.is_none() {
+                    self.tx.write_str(PROMPT)?;
+                }
             }
             Some(Ok(byte)) => self.input(byte, board)?,
             Some(Err(RxError(flags))) => {
@@ -226,32 +269,67 @@ impl Shell {
             }
             None => {}
         }
+        let ident = self.motor.identifying();
         let testing = self.motor.testing();
-        match self.motor.poll(board) {
+        let trial = self.motor.in_trial();
+        let (read, diag) = match &mut self.report {
+            Some(Reply::I2c(read)) => (Some(read), None),
+            Some(Reply::Diag(diag)) => (None, Some(diag)),
+            _ => (None, None),
+        };
+        match self.motor.poll(board, read, diag) {
             Ok(None) => {
+                if self.motor.weak_warning {
+                    self.motor.weak_warning = false;
+                    self.tx
+                        .write_str("\r\nWARN AS5600 weak magnet, angle available\r\n")?;
+                }
+                if (matches!(self.report, Some(Reply::Ident(_) | Reply::CurrentTrace(_)))
+                    && self.tx.len > TX_LEN - 512)
+                    || (matches!(self.report, Some(Reply::Baseline(_)))
+                        && self.tx.len > TX_LEN - 640)
+                {
+                    return Ok(());
+                }
+                // 診断は送信待ちを作らず、制御期限直前の整形も避ける。
+                if matches!(self.report, Some(Reply::Diag(_)))
+                    && (self.tx.len > TX_LEN - 160 || !self.motor.diag_output_ready(board.ticks()))
+                {
+                    return Ok(());
+                }
                 // 長い応答は分割して、各部分の間に受信と制御を進める。
                 if let Some(report) = &mut self.report
-                    && report.write_next(&mut self.tx)?
+                    && report.write_next(&self.motor, &mut self.tx)?
                 {
                     self.report = None;
                     self.prompt()?;
                 }
                 return Ok(());
             }
-            Ok(Some(message)) => write!(self.tx, "\r\n{message}\r\n")?,
+            Ok(Some(message)) => {
+                write!(self.tx, "\r\n{message}\r\n")?;
+                if ident {
+                    self.report = Some(Reply::Ident(0));
+                    return Ok(());
+                }
+            }
             Err(fault) => {
-                self.motor.fail(board, fault);
-                write!(
-                    self.tx,
-                    "\r\nerror: {fault:?}, outputs disabled. See foc_info\r\n"
-                )?;
+                self.motor.fail_and_report(board, fault, &mut self.tx)?;
+                if matches!(self.report, Some(Reply::Diag(_))) {
+                    foc::Diagnostic::aborted(fault, &mut self.tx)?;
+                }
             }
         }
         if testing {
             self.motor.write_test_results(&mut self.tx)?;
+        } else if trial {
+            self.motor.write_trial_results(&mut self.tx)?;
         }
         // 校正完了や異常通知を優先し、古い状態の表示は打ち切る。
         self.report = None;
+        if self.motor.pending_log.is_some() {
+            return Ok(());
+        }
         self.prompt()
     }
 
@@ -276,7 +354,11 @@ impl Shell {
                 self.tx.write_str("\r\n")?;
                 let line = core::str::from_utf8(&self.line[..self.len]).unwrap();
                 self.len = 0;
-                if self.invalid {
+                if self.motor.identifying() {
+                    // 同定中の新しい行は停止扱い。測定中の再設定・再始動を禁止。
+                    self.motor.stop(board);
+                    self.tx.write_str("Ident cancelled, outputs disabled\r\n")?;
+                } else if self.invalid {
                     self.invalid = false;
                     self.tx.write_str("error: input discarded\r\n")?;
                 } else {
@@ -289,11 +371,19 @@ impl Shell {
                             self.report = Some(Reply::Adc(report));
                             return Ok(());
                         }
+                        commands::Action::I2c(read) => {
+                            self.report = Some(Reply::I2c(read));
+                            return Ok(());
+                        }
+                        commands::Action::Diag => {
+                            self.report = Some(Reply::Diag(foc::Diagnostic::default()));
+                            return Ok(());
+                        }
                         commands::Action::Reboot => self.reboot = true,
                         commands::Action::Prompt => {}
                     }
                 }
-                if !self.reboot {
+                if !self.reboot && !self.motor.identifying() && self.motor.pending_log.is_none() {
                     self.tx.write_str(PROMPT)?;
                 }
             }
