@@ -3388,6 +3388,43 @@ fn swing_zero_is_passive_and_separate_from_electrical_alignment() {
 }
 
 #[test]
+fn swing_wrap_one_count_and_return_keep_the_restoring_sign() {
+    for direction in [-1, 1] {
+        for delta in [-1, 1] {
+            let (mut s, mut b) = configured();
+            let zero = if delta == 1 { 4095 } else { 0 };
+            b.sensor.raw = zero;
+            b.run(
+                &mut s,
+                std::format!(
+                    "experiment on\rfoc_dir {direction}\rfoc_offset 32634\rfoc_pos_zero\r\
+                     foc_pos_pd 12 0.4\rfoc_swing 45 100\r"
+                )
+                .as_bytes(),
+            );
+            b.settle(&mut s);
+            // 1 ms 時点の目標は 0。1 count の P は 1.044 mA、D は 2 mA。
+            b.sensor.raw = 4095 - zero;
+            b.current_step(&mut s);
+            b.current_step(&mut s);
+            let info = b.run(&mut s, b"foc_info\r");
+            let expected = -3 * direction * delta;
+            assert!(
+                info.contains(&std::format!("target_mA={expected} ")),
+                "{info}"
+            );
+            b.sensor.raw = zero;
+            b.current_step(&mut s);
+            b.current_step(&mut s);
+            let info = b.run(&mut s, b"foc_info\r");
+            assert!(b.active && info.contains("target_mA=0 "), "{info}");
+            b.run(&mut s, b"foc_stop\r");
+            assert!(b.phases_low(false));
+        }
+    }
+}
+
+#[test]
 fn foc_pos_pd_updates_swing_without_changing_current_foc() {
     let (mut s, mut b) = configured();
     b.run(&mut s, b"experiment on\rfoc_offset 0\rfoc_pos_zero\r");
@@ -4596,4 +4633,245 @@ fn swing_trace_does_not_count_a_missed_update_or_extend_the_period() {
     let values: std::vec::Vec<i32> = first.split(',').map(|x| x.parse().unwrap()).collect();
     assert_eq!(&values[4..6], &feedback);
     assert!(rows.next_back().unwrap().starts_with("1000,20,"));
+}
+
+#[test]
+fn swing_feedforward_uart_and_zero_restore() {
+    let (mut s, mut b) = configured();
+    b.run(
+        &mut s,
+        b"experiment on\rfoc_offset 0\rfoc_pos_zero\rfoc_pos_pd 12 0.4\r",
+    );
+    for (setting, expected) in [
+        ("", 0),
+        ("foc_pos_ff 0 0 0.6\r", 57),
+        ("foc_pos_ff 0.006667 0.002 0.6\r", 61),
+        ("foc_pos_ff 0 0 0\r", 0),
+    ] {
+        let reply = b.run(&mut s, setting.as_bytes());
+        assert!(!reply.contains("error:"));
+        if expected == 61 {
+            assert!(reply.contains("foc_pos_ff 0.006667 0.002000 0.600000"));
+        }
+        for invalid in [
+            "-1 0 0",
+            "0 1 0.0000001",
+            "1 2",
+            "0 0 4294.967296",
+            "1 2 3 4",
+        ] {
+            let r = b.run(&mut s, std::format!("foc_pos_ff {invalid}\r").as_bytes());
+            assert!(r.contains("error:"));
+        }
+        assert!(b.phases_low(false));
+        b.run(&mut s, b"foc_swing 45 2\r");
+        b.settle(&mut s);
+        let r = b.run(&mut s, b"foc_info\r");
+        assert!(r.contains(&std::format!("target_mA={expected} ")), "{r}");
+        assert!(
+            b.run(&mut s, b"foc_pos_ff 1 1 1\r")
+                .contains("foc_stop first")
+        );
+        b.run(&mut s, b"foc_stop\r");
+        assert!(b.phases_low(false));
+    }
+}
+
+#[test]
+fn swing_range_check_precedes_en_arm_and_next_current_output() {
+    for sign in [-1, 1] {
+        let (mut s, mut b) = configured();
+        b.run(
+            &mut s,
+            b"experiment on\rfoc_dir -1\rfoc_offset 32634\rfoc_pos_zero\rfoc_pos_ff 0 0 0.6\r",
+        );
+        let outside = (sign * 1025_i32).rem_euclid(4096) as u16;
+        b.sensor.raw = outside;
+        let rises = b.en_rises;
+        let r = b.run(&mut s, b"foc_swing 45 2\r");
+        assert!(
+            r.contains("Swing angle limit") && b.phases_low(false),
+            "{r}"
+        );
+        assert_eq!(b.en_rises, rises);
+        b.sensor.raw = 0;
+        b.run(&mut s, b"foc_swing 45 2\r");
+        assert!(b.en);
+        b.sensor.raw = outside;
+        b.settle(&mut s);
+        assert!(b.phases_low(false));
+        assert_eq!(b.enables, 0);
+        for setting in [
+            "foc_pos_ff 0 0 0.6\r",
+            "foc_pos_ff 0.006667 0.002 0.6\r",
+            "foc_pos_ff 0 0 0\r",
+        ] {
+            b.sensor.raw = 0;
+            b.run(&mut s, setting.as_bytes());
+            b.run(&mut s, b"foc_swing 45 2\r");
+            b.settle(&mut s);
+            assert!(b.active);
+            // 旧エネルギー停止条件、目標端点、目標超過、復路を通過しても通電を継続する。
+            let enables = b.enables;
+            for count in [100, 500, 512, 513, 550, 512, 300, 0] {
+                b.sensor.raw = (sign * count).rem_euclid(4096) as u16;
+                b.current_step(&mut s);
+                b.current_step(&mut s);
+                assert!(
+                    b.active && b.en && b.enables == enables,
+                    "{setting} {count}"
+                );
+            }
+            b.sensor.raw = outside;
+            for _ in 0..8 {
+                b.current_step(&mut s);
+            }
+            let r = b.run(&mut s, b"foc_info\r");
+            assert!(
+                b.phases_low(false) && r.contains("Swing angle limit"),
+                "{r}"
+            );
+            assert!(r.contains("ref_dq_mA=[0, 0]") && r.contains("Udq_bp=[0, 0]"));
+        }
+    }
+}
+
+#[test]
+fn swing_feedforward_trace_keeps_csv_and_update_rates() {
+    let (mut s, mut b) = configured();
+    b.run(&mut s,b"experiment on\rfoc_offset 0\rfoc_pos_zero\rfoc_pos_pd 0 0\rfoc_pos_ff 0.006667 0.002 0.6\rfoc_swing 45 2\r");
+    b.settle(&mut s);
+    assert!(
+        b.run(&mut s, b"foc_info\r")
+            .contains("foc_pos_ff 0.006667 0.002000 0.600000")
+    );
+    let scans = b.scans;
+    let reads = b.sensor.reads;
+    b.run(&mut s, b"foc_swing_trace\r");
+    for _ in 0..4000 {
+        b.current_step(&mut s);
+    }
+    assert_eq!(b.scans - scans, 3 * 4000);
+    assert_eq!(b.sensor.reads - reads, 3 * 2000);
+    assert!(b.active && b.timing.pwm_hz() == 20000);
+    b.feed(&mut s, &[3]);
+    assert!(b.phases_low(false));
+    let log = b.run(&mut s, b"foc_swing_log\r");
+    let rows: std::vec::Vec<_> = log
+        .lines()
+        .filter(|line| line.starts_with(|c: char| c.is_ascii_digit()))
+        .collect();
+    assert_eq!(rows.len(), 100);
+    for (i, sign) in [(24, 1), (74, -1)] {
+        let v: std::vec::Vec<i32> = rows[i].split(',').map(|s| s.parse().unwrap()).collect();
+        assert_eq!(v.len(), 14);
+        assert_eq!(v[1], 40);
+        // 頂点で 600 sin(π/4) − 6.667 π³/4 ≈ 373 mA。PD はゼロ。
+        assert!((v[2] - sign * 373).abs() <= 1);
+        assert!((v[12] - sign * 45000).abs() < 50);
+    }
+}
+
+#[test]
+fn current_ramp_changes_only_the_slew_and_never_passes_the_goal() {
+    let (mut s, mut b) = configured();
+    for bad in ["0", "-1", "4000.5", "4000 1", "2147483648"] {
+        let r = b.run(&mut s, std::format!("current_ramp {bad}\r").as_bytes());
+        assert!(r.contains("error:") && b.phases_low(false), "{r}");
+    }
+    assert!(
+        b.run(&mut s, b"current_ramp 4000\r")
+            .contains("current_ramp=4000 mA/s")
+    );
+    b.run(&mut s, b"foc_offset 0\rfoc_current 5\r");
+    b.settle(&mut s);
+    assert!(
+        b.run(&mut s, b"current_ramp 2000\r")
+            .contains("foc_stop first")
+    );
+    for (i, expected) in [2, 4, 5, 5, 3, 1, -1, -3, -5, -5].into_iter().enumerate() {
+        let r = b.run(&mut s, b"foc_info\r");
+        assert!(
+            b.active && r.contains(&std::format!("ref_dq_mA=[0, {expected}]")),
+            "{r}"
+        );
+        if i == 3 {
+            b.run(&mut s, b"foc_current -5\r");
+        }
+        b.current_step(&mut s);
+    }
+    b.run(&mut s, b"foc_current 0\r");
+    assert!(b.phases_low(false));
+    assert!(b.run(&mut s, b"foc_current 10001\r").contains("error:"));
+    assert!(b.phases_low(false));
+}
+
+#[test]
+fn fractional_current_ramp_counts_only_applied_updates_and_restarts_at_zero() {
+    let (mut s, mut b) = configured();
+    b.run(&mut s, b"foc_offset 0\rcurrent_ramp 1000\r");
+    for _ in 0..2 {
+        b.run(&mut s, b"foc_current -100\r");
+        b.settle(&mut s);
+        assert!(b.run(&mut s, b"foc_info\r").contains("ref_dq_mA=[0, 0]"));
+        b.pwm_delay = CURRENT_STEP;
+        b.current_step(&mut s);
+        // 期限超過では端数を消費しない。次の成功が累計 2 回目になる。
+        for expected in [0, -1, -1, -2] {
+            let r = b.run(&mut s, b"foc_info\r");
+            assert!(
+                b.active && r.contains(&std::format!("ref_dq_mA=[0, {expected}]")),
+                "{r}"
+            );
+            b.current_step(&mut s);
+        }
+        b.run(&mut s, b"foc_stop\r");
+        assert!(b.phases_low(false));
+    }
+}
+
+#[test]
+fn swing_default_and_explicit_ramp_match_and_only_the_reference_changes_first() {
+    let capture = |setting: &[u8]| {
+        let (mut s, mut b) = configured();
+        b.run(
+            &mut s,
+            b"experiment on\rpwm_init 7 20\rcurrent_config 150 150 150 300\rfoc_limit 50\r",
+        );
+        b.zero(&mut s);
+        b.run(&mut s,b"foc_dir -1\rfoc_offset 32634\rfoc_pos_zero\rcurrent_pi 1000 20000\rfoc_pos_pd 12 0.4\rfoc_pos_ff 0.0072 0.012 0.565\r");
+        b.run(&mut s, setting);
+        b.run(&mut s, b"foc_swing 45 2\r");
+        b.settle(&mut s);
+        b.run(&mut s, b"foc_swing_trace\r");
+        let mut duty = std::vec::Vec::new();
+        for _ in 0..4000 {
+            b.current_step(&mut s);
+            assert!(b.active);
+            duty.push(b.duty);
+        }
+        b.run(&mut s, b"foc_stop\r");
+        let log = b.run(&mut s, b"foc_swing_log\r");
+        let rows: std::vec::Vec<_> = log
+            .lines()
+            .filter(|line| line.starts_with(|c: char| c.is_ascii_digit()))
+            .map(|line| {
+                line.split(',')
+                    .map(|x| x.parse::<i32>().unwrap())
+                    .collect::<std::vec::Vec<_>>()
+            })
+            .collect();
+        assert_eq!(rows.len(), 100);
+        (duty, rows)
+    };
+    let normal = capture(b"");
+    assert_eq!(normal, capture(b"current_ramp 2000\r"));
+    let fast = capture(b"current_ramp 4000\r");
+    // 模擬エンコーダは固定。位置制御の指令は同一、ランプ後だけが異なる。
+    for (a, b) in normal.1.iter().zip(&fast.1) {
+        assert_eq!(&a[..3], &b[..3]);
+        assert_eq!(a[1], 40);
+        assert_eq!(&a[12..], &b[12..]);
+    }
+    assert!(fast.1[0][3] > normal.1[0][3]);
 }

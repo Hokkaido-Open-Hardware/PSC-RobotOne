@@ -13,7 +13,7 @@ build:
 
 test:
 	cargo test --lib --target $$(rustc --print host-tuple) --target-dir target
-	python3 -B -m unittest test_motor_ident
+	python3 -B -m unittest test_motor_ident test_swing_log test_swing_model
 
 clean:
 	cargo clean --target-dir target

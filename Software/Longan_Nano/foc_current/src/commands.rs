@@ -5,8 +5,8 @@ use core::fmt::{self, Write};
 
 const HELP: &str = "\
 help                        List commands\r\n\
-info                        Show board, UART settings and errors\r\n\
-led [on|off|toggle]          Read or change red LED (PC13)\r\n\
+info                        Board, UART settings/errors\r\n\
+led [on|off|toggle]          Red LED (PC13)\r\n\
 uptime                      Show elapsed seconds\r\n\
 adc_read                    PA0/3/4 raw, V, delta, mA and sum\r\n\
 i2c_read 1 addr reg len     I2C1, 1..32 bytes (AS5600: 1 0x36 0x0C 2)\r\n\
@@ -17,19 +17,20 @@ adc_noise_test              64 scans with EN high, PWM low\r\n\
 experiment on|off           Idle only, on logs drive overcurrent\r\n\
 pwm_init [pairs [kHz]]      1..32 pairs, 5|10|20 kHz (default 20)\r\n\
 current_config <U> <V> <W> <trip_mA>   Signed mV/A, trip 1..10000 mA\r\n\
-current_zero                EN high, PWM low, settle 5 ms then measure offsets\r\n\
+current_zero                EN high, PWM low, 5 ms, offsets\r\n\
 current_test [delta_pct]    Pulse U/V/W, 0.1..10.0%, default 0.5%, 2 ms each\r\n\
 motor_ident [vbus_mV]       Locked rotor, +/-1% max, CSV (default 9000)\r\n\
 foc_start <rpm> [amp_pct]   1..300 rpm, amp 0..50% (2, experiment 20), rpm*pairs <= 3000\r\n\
 foc_diag                    Open loop diagnostics\r\n\
 foc_amp <amp_pct>           Open loop only, ramp to 0..50% in 250 ms\r\n\
-current_pi <kp> <ki>        bp/A, bp/(A*s)\r\n\
+current_pi <kp> <ki>  bp/A, bp/(A*s) | current_ramp <mA/s>\r\n\
 foc_limit <1..50>           PI and alignment limit (% bus)\r\n\
 foc_dir <-1|1> | foc_offset <0..35999 cdeg>\r\n\
 foc_align [mA]              Voltage ramp, experiment default 150 mA\r\n\
 foc_trial <Iq_mA>           +/-1..100 mA, 2 s, 60 rpm trip\r\n\
 foc_current <Iq_mA>         Signed Iq, 0 stops\r\n\
 foc_pos_zero | foc_pos_pd <kp> <kd> | foc_swing <deg> <s>\r\n\
+foc_pos_ff <J/Kt> <B/Kt> <mgr/Kt>  SI\r\n\
 foc_swing_trace | foc_swing_log\r\n\
 pwm_info | foc_info | foc_stop | Ctrl+C\r\n\
 reboot                      Reset the MCU\r\n";
@@ -115,6 +116,11 @@ pub(super) fn run(
             None if matches!(args, ["current_test", ..]) => {
                 out.write_str("error: current_test [delta_pct 0.1..10.0, default 0.5]\r\n")?;
             }
+            None if matches!(args, ["foc_pos_ff", ..]) => {
+                out.write_str(
+                    "error: foc_pos_ff <J/Kt> <B/Kt> <mgr/Kt>, nonnegative, up to 6 decimals\r\n",
+                )?;
+            }
             None if matches!(args, ["foc_pos_pd", ..]) => {
                 out.write_str("error: foc_pos_pd <kp> <kd>, nonnegative, up to 3 decimals\r\n")?;
             }
@@ -183,6 +189,7 @@ pub enum Command {
     Start(u32, i32),
     Amp(i32),
     Gains(i32, i32),
+    CurrentRamp(u32),
     Limit(i32),
     Direction(i32),
     Offset(i32),
@@ -191,6 +198,7 @@ pub enum Command {
     Current(i32),
     PosZero,
     PosPd(u32, u32),
+    PosFf([u32; 3]),
     Swing(i32, u32),
     Stop,
 }
@@ -205,18 +213,18 @@ fn test_delta(text: &str) -> Option<u32> {
     (1..=100).contains(&tenths).then_some(tenths)
 }
 
-// mA 単位の位置ゲインを小数第 3 位まで丸めずに µA 単位へ変換する。
-fn position_gain(text: &str) -> Option<u32> {
+// 非負の固定小数。位置 PD は µA/度系、物理係数は µA/rad 系で保持する。
+fn fixed_gain(text: &str, decimals: u32) -> Option<u32> {
     let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
-    if !(1..=3).contains(&fraction.len()) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+    let digits = fraction.len() as u32;
+    if !(1..=decimals).contains(&digits) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let scale = [100, 10, 1][fraction.len() - 1];
     whole
         .parse::<u32>()
         .ok()?
-        .checked_mul(1000)?
-        .checked_add(fraction.parse::<u32>().ok()? * scale)
+        .checked_mul(10u32.pow(decimals))?
+        .checked_add(fraction.parse::<u32>().ok()? * 10u32.pow(decimals - digits))
 }
 
 fn parse(args: &[&str], experiment: bool) -> Option<Command> {
@@ -256,6 +264,7 @@ fn parse(args: &[&str], experiment: bool) -> Option<Command> {
         ["foc_start", rpm, amp] => Start(number(rpm, 1..=300)? as u32, number(amp, 0..=50)?),
         ["foc_amp", amp] => Amp(number(amp, 0..=50)?),
         ["current_pi", kp, ki] => Gains(number(kp, 1..=10000)?, number(ki, 0..=1000000)?),
+        ["current_ramp", n] => CurrentRamp(number(n, 1..=i32::MAX)? as u32),
         ["foc_limit", n] => Limit(number(n, 1..=50)? * 100),
         ["foc_dir", n] => Direction(number(n, -1..=1).filter(|&n| n != 0)?),
         ["foc_offset", n] => Offset(number(n, 0..=35999)?),
@@ -264,7 +273,8 @@ fn parse(args: &[&str], experiment: bool) -> Option<Command> {
         ["foc_trial", n] => Trial(number(n, -100..=100).filter(|&v| v != 0)?),
         ["foc_current", n] => Current(number(n, -10000..=10000)?),
         ["foc_pos_zero"] => PosZero,
-        ["foc_pos_pd", kp, kd] => PosPd(position_gain(kp)?, position_gain(kd)?),
+        ["foc_pos_pd", kp, kd] => PosPd(fixed_gain(kp, 3)?, fixed_gain(kd, 3)?),
+        ["foc_pos_ff", j, b, g] => PosFf([fixed_gain(j, 6)?, fixed_gain(b, 6)?, fixed_gain(g, 6)?]),
         ["foc_swing", deg, seconds] => Swing(
             number(deg, 1..=180)?,
             seconds.parse::<u32>().ok().filter(|&s| s > 0)?,

@@ -151,6 +151,7 @@ pub struct Motor {
     offset: Option<i32>,
     pos_zero: Option<i32>,
     pos_pd: swing::Gains,
+    pos_ff: [u32; 3], // J/Kt, B/Kt, mgr/Kt（µA 系）
     swing: Option<swing::Swing>,
     swing_trace: swing_trace::Capture,
     wiring_ok: bool,
@@ -166,6 +167,8 @@ pub struct Motor {
     stats: AdcStats,
     control: Controller,
     inactive_control: Controller,
+    ramp_ma_s: Option<u32>, // 未指定時は従来の 1 mA/周期（2 kHz で 2000 mA/s）
+    ramp_remainder: u32,
     target: i32,
     reference: [i32; 2],
     sample: Option<[u16; 3]>,
@@ -350,6 +353,7 @@ impl Motor {
         self.swing_trace.cancel();
         self.target = 0;
         self.reference = [0; 2];
+        self.ramp_remainder = 0;
         self.voltage = [0; 2];
         self.duty = [0; 3];
         self.limited = false;
@@ -528,6 +532,14 @@ impl Motor {
                 self.control.kp = kp;
                 self.control.ki = ki;
             }
+            CurrentRamp(rate) => {
+                self.ramp_ma_s = Some(rate);
+                return write!(out, "current_ramp={rate} mA/s\r\n");
+            }
+            PosFf(values) => {
+                self.pos_ff = values;
+                return write_ff(values, out);
+            }
             Limit(bp) => self.control.limit = bp,
             Direction(dir) => {
                 if self.direction != dir {
@@ -593,7 +605,9 @@ impl Motor {
                 let Some(zero) = self.pos_zero else {
                     return out.write_str("error: run foc_pos_zero first\r\n");
                 };
-                self.swing = Some(swing::Swing::new(zero, deg, seconds));
+                let mut motion = swing::Swing::new(zero, deg, seconds);
+                motion.set_model(self.pos_ff);
+                self.swing = Some(motion);
                 self.begin_feedback(Mode::Current, 0, board.ticks());
                 return write!(
                     out,
@@ -766,6 +780,13 @@ impl Motor {
                     self.mode = Mode::Idle;
                     return Ok(Some("Position zero recorded, outputs disabled"));
                 }
+                // EN 前、PWM 開始直前、運転中の各角度更新で確認。異常な周回を折り返さない。
+                if let Some(swing) = &self.swing
+                    && swing.at_boundary(raw, delta, self.direction)
+                {
+                    self.stop(board);
+                    return Ok(Some("Swing angle limit, outputs disabled"));
+                }
                 if self.stage == Stage::Off {
                     self.begin_hold(board)?;
                     self.next_angle = self.ready_at;
@@ -867,13 +888,22 @@ impl Motor {
             self.limited,
             self.tracking_errors,
         );
-        // 符号反転時も 1 周期 1 mA ずつ指令を変える。
+        // 短時間試験のランプと減速時の制限は従来どおり。
         let goal = if self.mode == Mode::Trial {
             self.trial.request(self.target)
         } else {
             self.target
         };
-        self.reference[1] += (goal - self.reference[1]).signum();
+        // 1 mA 未満の端数だけ繰り越し、PWM 書き込み成功時に確定する。
+        let (step_ma, remainder) = match self.ramp_ma_s {
+            Some(rate) if self.mode == Mode::Current => {
+                let hz = self.timing.control_hz();
+                let total = rate + self.ramp_remainder;
+                ((total / hz) as i32, total % hz)
+            }
+            _ => (1, 0),
+        };
+        self.reference[1] += (goal - self.reference[1]).clamp(-step_ma, step_ma);
         if self.mode == Mode::Trial && self.reference[1].abs() > goal.abs() {
             self.reference[1] = goal;
         }
@@ -898,6 +928,7 @@ impl Motor {
         let old_duty = self.duty;
         self.step_current(theta);
         if board.write_phases_before(self.duty, old_duty, deadline) {
+            self.ramp_remainder = remainder;
             self.record_cycle(board.ticks(), deadline);
             self.trace_swing_cycle(true);
         } else {
@@ -1186,6 +1217,7 @@ impl Motor {
             voltage: self.voltage,
             duty: self.duty,
             limited: self.limited,
+            pos_ff: self.pos_ff,
             kp: self.control.kp,
             ki: self.control.ki,
             limit: self.control.limit,
@@ -1225,6 +1257,7 @@ pub struct Report {
     voltage: [i32; 2],
     duty: [u32; 3],
     limited: bool,
+    pos_ff: [u32; 3],
     kp: i32,
     ki: i32,
     limit: i32,
@@ -1234,6 +1267,14 @@ pub struct Report {
     milli_rpm: u32,
     amp_bp: i32,
     field_angle: i32,
+}
+
+fn write_ff(coefficients: [u32; 3], out: &mut impl Write) -> fmt::Result {
+    out.write_str("foc_pos_ff")?;
+    for n in coefficients {
+        write!(out, " {}.{:06}", n / 1_000_000, n % 1_000_000)?;
+    }
+    out.write_str("\r\n")
 }
 
 impl Report {
@@ -1303,6 +1344,7 @@ impl Report {
                     self.wiring_ok, self.aligned
                 )?;
             }
+            4 if self.pos_ff != [0; 3] => write_ff(self.pos_ff, out)?,
             _ if self.mode == Mode::OpenLoop => {
                 write!(
                     out,
