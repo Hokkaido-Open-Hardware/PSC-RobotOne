@@ -145,6 +145,7 @@ enum Reply {
     Diag(foc::Diagnostic),
     Ident(usize),
     CurrentTrace(usize),
+    SwingLog(usize),
     Baseline(&'static str),
 }
 
@@ -157,6 +158,7 @@ impl Reply {
             Self::Diag(diag) => diag.write_next(out),
             Self::Ident(line) => motor.write_ident(line, out),
             Self::CurrentTrace(line) => motor.write_trace(line, out),
+            Self::SwingLog(line) => motor.write_swing_log(line, out),
             Self::Baseline(label) => {
                 motor.write_baseline(label, out)?;
                 Ok(true)
@@ -291,6 +293,9 @@ impl Shell {
                 {
                     return Ok(());
                 }
+                if matches!(self.report, Some(Reply::SwingLog(_))) && self.tx.len > TX_LEN - 256 {
+                    return Ok(());
+                }
                 // 診断は送信待ちを作らず、制御期限直前の整形も避ける。
                 if matches!(self.report, Some(Reply::Diag(_)))
                     && (self.tx.len > TX_LEN - 160 || !self.motor.diag_output_ready(board.ticks()))
@@ -377,6 +382,10 @@ impl Shell {
                         }
                         commands::Action::Diag => {
                             self.report = Some(Reply::Diag(foc::Diagnostic::default()));
+                            return Ok(());
+                        }
+                        commands::Action::SwingLog => {
+                            self.report = Some(Reply::SwingLog(0));
                             return Ok(());
                         }
                         commands::Action::Reboot => self.reboot = true,

@@ -3300,6 +3300,7 @@ struct Rotor {
     speed: f64,
     amps: [f64; 3],
     dead_counts: u32,
+    gravity_nm: f64,
 }
 
 impl Rotor {
@@ -3314,7 +3315,7 @@ impl Rotor {
             let neutral = f64::from(b.duty.iter().sum::<u32>()) / 3.0;
             let span = b.duty.iter().max().unwrap() - b.duty.iter().min().unwrap();
             let scale = f64::from(span.saturating_sub(self.dead_counts)) / f64::from(span.max(1));
-            let mut torque = 0.0;
+            let mut torque = -self.gravity_nm * self.position.sin();
             for (i, a) in self.amps.iter_mut().enumerate() {
                 let v = 9.0 * scale * (f64::from(b.duty[i]) - neutral) / 5400.0;
                 let k = -0.05 * (7.0 * self.position - TAU * i as f64 / 3.0).sin();
@@ -3334,6 +3335,223 @@ impl Rotor {
             b.advance_us(s, 100);
         }
     }
+}
+
+#[test]
+fn swing_zero_is_passive_and_separate_from_electrical_alignment() {
+    let (mut s, mut b) = configured();
+    let en = b.en_rises;
+    b.sensor.raw = 4094;
+    assert!(
+        b.run(&mut s, b"foc_pos_zero\r")
+            .contains("Position zero recorded")
+    );
+    assert!(b.run(&mut s, b"foc_swing 45 4\r").contains("foc_offset"));
+    b.run(&mut s, b"foc_dir -1\rfoc_offset 1234\rfoc_pos_zero\r");
+    let info = b.run(&mut s, b"foc_info\r");
+    assert!(
+        info.contains("raw=4094") && info.contains("offset_cdeg=Some(1234)"),
+        "{info}"
+    );
+    for args in ["", "0 4", "181 4", "45 0", "-45 4", "45 -4", "45 4 extra"] {
+        let result = b.run(&mut s, std::format!("foc_swing {args}\r").as_bytes());
+        assert!(result.contains("error:"), "{result}");
+    }
+    assert_eq!(b.en_rises, en);
+    assert!(b.phases_low(false));
+
+    b.sensor.raw = 2;
+    b.run(&mut s, b"foc_swing 45 4\r");
+    assert!(b.en && !b.active);
+    b.settle(&mut s);
+    let info = b.run(&mut s, b"foc_info\r");
+    // 方向 -1、折り返して -4 count。D 項は 0 から開始。
+    assert!(info.contains("target_mA=1 ref_dq_mA=[0, 1]"), "{info}");
+    for cmd in [
+        "foc_pos_zero",
+        "foc_start 20",
+        "foc_current 20",
+        "foc_swing 30 2",
+    ] {
+        assert!(
+            b.run(&mut s, std::format!("{cmd}\r").as_bytes())
+                .contains("foc_stop first")
+        );
+    }
+    b.run(&mut s, b"foc_stop\rfoc_swing 45 4\r");
+    assert!(b.en && !b.active);
+    b.feed(&mut s, &[3]);
+    assert!(b.phases_low(false));
+    b.sensor.status = 0;
+    assert!(b.run(&mut s, b"foc_pos_zero\r").contains("Magnet"));
+    assert!(b.phases_low(false));
+}
+
+#[test]
+fn foc_pos_pd_updates_swing_without_changing_current_foc() {
+    let (mut s, mut b) = configured();
+    b.run(&mut s, b"experiment on\rfoc_offset 0\rfoc_pos_zero\r");
+    b.sensor.raw = 512; // 真下から +45 度。最初の 1 ms は目標が 0.001 度単位で 0。
+    b.run(&mut s, b"foc_swing 1 100\r");
+    b.settle(&mut s);
+    let info = b.run(&mut s, b"foc_info\r");
+    assert!(info.contains("target_mA=-180 "), "{info}");
+
+    let reply = b.run(&mut s, b"foc_pos_pd 8 0.2\r");
+    assert!(reply.contains("pos_kp=8.000 pos_kd=0.200"), "{reply}");
+    b.current_step(&mut s);
+    b.current_step(&mut s);
+    let info = b.run(&mut s, b"foc_info\r");
+    assert!(b.active && info.contains("target_mA=-360 "), "{info}");
+    assert!(
+        info.contains(
+            "kp=1000 ki=20000 limit_bp=2000 pwm_Hz=20000 current_Hz=2000 encoder_Hz=1000"
+        ),
+        "{info}"
+    );
+
+    b.run(&mut s, b"foc_stop\rfoc_pos_pd 4.5 0.125\r");
+    for args in [
+        "8",
+        "-1 0",
+        "8 -1",
+        "8 0.0001",
+        "8 0.2x",
+        "8 0.2 extra",
+        "4294967.296 0",
+    ] {
+        let reply = b.run(&mut s, std::format!("foc_pos_pd {args}\r").as_bytes());
+        assert!(reply.contains("error:"), "{reply}");
+    }
+    assert!(b.phases_low(false));
+    b.run(&mut s, b"foc_swing 1 100\r");
+    b.settle(&mut s);
+    let info = b.run(&mut s, b"foc_info\r");
+    assert!(info.contains("target_mA=-203 "), "{info}");
+    // 8 count の移動でフィルター後は 43 度/s。D 項は -5.375 mA。
+    b.sensor.raw += 8;
+    b.current_step(&mut s);
+    b.current_step(&mut s);
+    let info = b.run(&mut s, b"foc_info\r");
+    assert!(info.contains("target_mA=-211 "), "{info}");
+    b.run(&mut s, b"foc_stop\r");
+    assert!(b.phases_low(false));
+}
+
+#[test]
+fn experiment_swing_accepts_manual_offset_without_alignment() {
+    let mut s = Shell::new();
+    let mut b = MockBoard {
+        sample: [2048; 3],
+        ..MockBoard::default()
+    };
+    b.sensor.status = 0x33;
+    b.sensor.raw = 151;
+    b.run(
+        &mut s,
+        b"experiment on\rpwm_init 7 20\rcurrent_config 150 150 150 300\r",
+    );
+    assert!(
+        b.run(&mut s, b"foc_swing 45 4\r")
+            .contains("current_zero first")
+    );
+    b.zero(&mut s);
+    b.run(&mut s, b"foc_dir -1\rfoc_offset 1234\r");
+    assert!(
+        b.run(&mut s, b"foc_swing 45 4\r")
+            .contains("foc_pos_zero first")
+    );
+    b.run(&mut s, b"foc_pos_zero\r");
+    assert!(b.phases_low(false));
+
+    let start = b.run(&mut s, b"foc_swing 45 4\r");
+    assert!(b.en && !b.active, "{start}");
+    b.settle(&mut s);
+    let info = b.run(&mut s, b"foc_info\r");
+    assert!(
+        b.active && info.contains("FOC Current enabled=true stage=Pwm"),
+        "{info}"
+    );
+    assert!(
+        info.contains("direction=-1") && info.contains("offset_cdeg=Some(1234)"),
+        "{info}"
+    );
+    assert!(info.contains("target_mA=0 ref_dq_mA=[0, 0]"), "{info}");
+    b.run(&mut s, b"foc_stop\r");
+    // 手動設定を許可するのは振り子運転だけ。方向変更後はオフセットを再設定する。
+    assert!(
+        b.run(&mut s, b"foc_current 100\r")
+            .contains("foc_align first")
+    );
+    assert!(
+        b.run(&mut s, b"foc_dir 1\rfoc_swing 45 4\r")
+            .contains("foc_offset")
+    );
+    assert!(b.phases_low(false));
+}
+
+#[test]
+fn swing_starts_in_current_foc_and_repeats_from_rest() {
+    let (mut s, mut b) = configured();
+    b.sensor.status = 0x33;
+    b.run(
+        &mut s,
+        b"experiment on\rpwm_init 7 20\rcurrent_config 150 150 150 300\r",
+    );
+    b.zero(&mut s);
+    let mut motor = Rotor::default();
+    b.run(&mut s, b"foc_align\r");
+    motor.run(&mut s, &mut b, 2700);
+    assert!(b.phases_low(false));
+    assert!(
+        b.run(&mut s, b"foc_swing 45 4\r")
+            .contains("foc_pos_zero first")
+    );
+
+    // 取り付け後、真下で静止。逆向きの AS5600 は正側で 0 をまたぐ。
+    motor = Rotor {
+        gravity_nm: 0.0005,
+        ..Rotor::default()
+    };
+    motor.run(&mut s, &mut b, 1);
+    let rises = b.en_rises;
+    let zero = b.run(&mut s, b"foc_pos_zero\r");
+    assert!(zero.contains("Position zero recorded"), "{zero}");
+    assert_eq!(b.en_rises, rises);
+    b.run(&mut s, b"foc_swing 45 4\r");
+    assert!(b.en && !b.active);
+    b.settle(&mut s);
+    let info = b.run(&mut s, b"foc_info\r");
+    assert!(
+        info.contains("FOC Current enabled=true stage=Pwm") && info.contains("direction=-1"),
+        "{info}"
+    );
+    assert!(
+        info.contains("target_mA=0 ref_dq_mA=[0, 0]") && info.contains("Udq_bp=[0, 0]"),
+        "{info}"
+    );
+    assert!(
+        info.contains(
+            "kp=1000 ki=20000 limit_bp=2000 pwm_Hz=20000 current_Hz=2000 encoder_Hz=1000"
+        ),
+        "{info}"
+    );
+    for expected in [45.0, 0.0, -45.0, 0.0, 45.0, 0.0, -45.0, 0.0] {
+        motor.run(&mut s, &mut b, 1000);
+        let info = b.run(&mut s, b"foc_info\r");
+        let degrees = motor.position.to_degrees();
+        assert!(
+            b.active && (degrees - expected).abs() < 10.0,
+            "{degrees} vs {expected}: {info}"
+        );
+    }
+    assert_eq!(b.en_rises, rises + 1);
+    b.run(&mut s, b"foc_stop\r");
+    assert!(b.phases_low(false));
+    let info = b.run(&mut s, b"foc_current 30\rfoc_info\r");
+    assert!(info.contains("target_mA=30"), "{info}");
+    b.run(&mut s, b"foc_current 0\r");
+    assert!(b.phases_low(false));
 }
 
 fn voltage_start_for_handoff() -> (Shell, MockBoard) {
@@ -4226,4 +4444,156 @@ fn stop_and_adc_fault_interrupt_preflight_before_pwm() {
         assert!(b.phases_low(false) && r.contains(reason), "{r}");
         assert_eq!(b.enables, 0);
     }
+}
+
+#[test]
+fn swing_pi_snapshot_can_follow_an_unsaturated_reversal() {
+    let mut pi = current::Controller::experiment();
+    pi.limit = 5000;
+    let hz = Timing::Khz20.control_hz();
+    assert_eq!(hz, 2000);
+    // 合成入力例。実機の過去の電流を推定したものではない。
+    // +173 mA の偏差が 72 回で +124.56 bp。±173 mA のランプ部分の総和は 0。
+    for _ in 0..72 {
+        pi.step([0, 174], [-85, 1], hz);
+    }
+    for q in (-173..=173).rev() {
+        pi.step([0, q], [0, 0], hz);
+    }
+    // -177 mA で P=-177 bp、I=124.56-1.77=122.79 bp。
+    assert_eq!(pi.step([0, -174], [1, 3], hz), [60, -54]);
+    for _ in 0..69 {
+        pi.step([0, -174], [1, 3], hz);
+    }
+    assert_eq!(pi.step([0, -174], [1, 3], hz)[1], -178);
+}
+
+#[test]
+fn swing_pi_stops_windup_and_releases_in_both_directions() {
+    let hz = Timing::Khz20.control_hz();
+    for sign in [-1, 1] {
+        let mut pi = current::Controller::experiment();
+        pi.limit = 5000;
+        // P=400 bp、I は 4 bp/周期。1150 周期で上限に達した後は増えない。
+        for _ in 0..2000 {
+            pi.step([0, sign * 400], [0; 2], hz);
+        }
+        assert_eq!(pi.step([0; 2], [0; 2], hz)[1], sign * 4600);
+        assert_eq!(pi.step([0, -sign * 400], [0; 2], hz)[1], sign * 4196);
+        for _ in 1..1150 {
+            pi.step([0, -sign * 400], [0; 2], hz);
+        }
+        assert_eq!(pi.step([0; 2], [0; 2], hz), [0; 2]);
+    }
+}
+
+#[test]
+fn swing_snapshot_voltage_survives_pwm_rounding_at_every_electrical_angle() {
+    // 実測ログの RAW ANGLE、方向、電気角オフセット、電流ゼロ点と ADC を再計算。
+    let offset = ((32634 * i64::from(field::TURN) + 18000) / 36000) as i32;
+    let theta = (-3963 * (field::TURN / field::COUNTS) * 7 - offset).rem_euclid(field::TURN);
+    let ma = current::Sensors::convert([2015, 2019, 2022], [2015, 2018, 2021], [150; 3]).unwrap();
+    assert_eq!(field::currents(theta, current::drv8316_ma(ma)), [1, 3]);
+    assert_eq!(field::phases(theta, [60, -54]), [2712, 2730, 2658]);
+    let mut min_span = PERIOD;
+    let mut max_span = 0;
+    for angle in 0..field::TURN {
+        let duty = field::phases(angle, [60, -54]);
+        let (pwm, scaled) = field::low_side_pwm(duty);
+        assert!(!scaled);
+        assert_eq!(field::extend_low_window(pwm), duty);
+        let span = duty.iter().max().unwrap() - duty.iter().min().unwrap();
+        min_span = min_span.min(span);
+        max_span = max_span.max(span);
+    }
+    assert_eq!((min_span, max_span), (66, 76));
+}
+
+#[test]
+fn swing_trace_one_period_does_not_change_pwm_or_wait_for_uart() {
+    let start = || {
+        let (mut s, mut b) = configured();
+        b.run(
+            &mut s,
+            b"experiment on\rpwm_init 7 20\rcurrent_config 150 150 150 300\rfoc_limit 50\r",
+        );
+        b.zero(&mut s);
+        b.run(
+            &mut s,
+            b"foc_dir -1\rfoc_offset 32634\rfoc_pos_pd 12 0.4\rfoc_pos_zero\r",
+        );
+        b.run(&mut s, b"foc_swing 30 4\r");
+        b.settle(&mut s);
+        (s, b)
+    };
+    let (mut s, mut b) = start();
+    let (mut control, mut other) = start();
+    b.blocked = true;
+    b.feed(&mut s, b"foc_swing_trace\r");
+    for _ in 0..8100 {
+        b.current_step(&mut s);
+        other.current_step(&mut control);
+        assert!(b.active && b.duty == other.duty);
+    }
+    assert_eq!((b.scans, b.sensor.reads), (other.scans, other.sensor.reads));
+    assert!(b.output.is_empty());
+    b.feed(&mut s, b"foc_stop\r");
+    assert!(b.phases_low(false));
+    b.blocked = false;
+    let result = b.run(&mut s, b"foc_swing_log\r");
+    let mut rows = result
+        .lines()
+        .skip_while(|line| !line.starts_with("end_ms,"))
+        .skip(1);
+    for i in 1..=100 {
+        let row = rows.next().unwrap();
+        let v: std::vec::Vec<i32> = row.split(',').map(|s| s.parse().unwrap()).collect();
+        assert_eq!(v.len(), 14);
+        assert_eq!(v[13], 0);
+        if i == 25 || i == 75 {
+            assert!((v[12] - if i == 25 { 30000 } else { -30000 }).abs() < 100);
+        }
+        assert_eq!(&v[..2], &[40 * i, 80]);
+        assert_eq!(&v[4..6], &[0, 0]);
+        assert!(v[6] >= v[3].abs());
+        if v[10] == 0 {
+            assert!((v[8] - v[9] - v[3]).abs() <= 1, "{row}");
+        }
+    }
+    assert_eq!(rows.next(), Some("PSC-MCU> "));
+    b.run(&mut s, b"foc_swing 30 4\r");
+    b.settle(&mut s);
+    b.run(&mut s, b"foc_swing_trace\r");
+    b.current_step(&mut s);
+    b.feed(&mut s, &[3]);
+    assert!(b.phases_low(false));
+    assert!(b.run(&mut s, b"foc_swing_log\r").contains("error:"));
+}
+
+#[test]
+fn swing_trace_does_not_count_a_missed_update_or_extend_the_period() {
+    let (mut s, mut b) = configured();
+    assert!(b.run(&mut s, b"foc_swing_trace\r").contains("error:"));
+    b.run(&mut s, b"experiment on\rfoc_offset 0\rfoc_pos_zero\r");
+    b.run(&mut s, b"foc_swing 1 1\r");
+    b.settle(&mut s);
+    b.run(&mut s, b"foc_swing_trace\r");
+    b.sample = [2048, 2058, 2038];
+    let feedback = field::currents(0, current::drv8316_ma([0, 10, -10]));
+    b.advance_us(&mut s, 1000); // 一度の期限超過で次の境界まで旧 PWM を維持
+    for _ in 2..2000 {
+        b.current_step(&mut s);
+    }
+    assert!(b.active);
+    assert!(b.run(&mut s, b"foc_swing_log\r").contains("error:"));
+    b.run(&mut s, b"foc_stop\r");
+    let result = b.run(&mut s, b"foc_swing_log\r");
+    let mut rows = result
+        .lines()
+        .filter(|line| line.starts_with(|c: char| c.is_ascii_digit()));
+    let first = rows.next().unwrap();
+    assert!(first.starts_with("10,18,"), "{first}");
+    let values: std::vec::Vec<i32> = first.split(',').map(|x| x.parse().unwrap()).collect();
+    assert_eq!(&values[4..6], &feedback);
+    assert!(rows.next_back().unwrap().starts_with("1000,20,"));
 }

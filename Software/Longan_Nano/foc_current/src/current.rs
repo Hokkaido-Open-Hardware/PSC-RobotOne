@@ -164,4 +164,10 @@ impl Controller {
         }
         voltage
     }
+
+    pub(crate) fn q_integral_bp(&self, hz: u32) -> i32 {
+        let scale = 1000 * i64::from(hz);
+        let q = self.integral[1];
+        ((q + q.signum() * (scale / 2)) / scale) as i32
+    }
 }

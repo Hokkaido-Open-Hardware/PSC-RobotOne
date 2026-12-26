@@ -63,7 +63,9 @@ impl Motor {
                     read.capture_encoder(&[self.status, hi, lo]);
                 }
             }
-            Mode::Test | Mode::Ident | Mode::Zero | Mode::Noise => return Err("I2C busy"),
+            Mode::Test | Mode::Ident | Mode::Zero | Mode::Noise | Mode::PosZero => {
+                return Err("I2C busy");
+            }
         }
         Ok(read)
     }

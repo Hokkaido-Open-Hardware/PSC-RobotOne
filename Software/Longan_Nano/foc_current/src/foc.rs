@@ -7,6 +7,8 @@ mod i2c_read;
 mod ident;
 mod open_loop;
 mod start_current;
+mod swing;
+mod swing_trace;
 mod trial;
 
 pub use i2c_read::I2cRead;
@@ -27,6 +29,7 @@ const ANGLE_PERIOD: u64 = SECOND / 1000;
 enum Mode {
     #[default]
     Idle,
+    PosZero,
     Zero,
     Noise,
     Test,
@@ -146,6 +149,10 @@ pub struct Motor {
     pairs: i32,
     direction: i32,
     offset: Option<i32>,
+    pos_zero: Option<i32>,
+    pos_pd: swing::Gains,
+    swing: Option<swing::Swing>,
+    swing_trace: swing_trace::Capture,
     wiring_ok: bool,
     aligned: bool,
     align: Alignment,
@@ -339,6 +346,8 @@ impl Motor {
         }
         self.stage = Stage::Off;
         self.mode = Mode::Idle;
+        self.swing = None;
+        self.swing_trace.cancel();
         self.target = 0;
         self.reference = [0; 2];
         self.voltage = [0; 2];
@@ -397,6 +406,7 @@ impl Motor {
         }
         self.fault = Some(fault);
         self.offset = None;
+        self.pos_zero = None;
         self.aligned = false;
         // 移動量・静止の不一致だけならゼロ点は引き続き有効。
         if fault != Fault::Alignment {
@@ -432,13 +442,27 @@ impl Motor {
             Current(n) if self.mode == Mode::OpenLoop && self.experiment => {
                 return self.request_current(n, out);
             }
-            Current(n) if self.mode == Mode::Current => {
+            Current(n) if self.mode == Mode::Current && self.swing.is_none() => {
                 if !self.experiment && n.abs() >= self.sensors.trip {
                     self.stop(board);
                     return out.write_str("error: Iq exceeds limit, outputs disabled\r\n");
                 }
                 self.target = n;
                 return write!(out, "Iq={n} mA\r\n");
+            }
+            PosPd(kp, kd) => {
+                if self.mode != Mode::Idle && self.swing.is_none() {
+                    return out.write_str("error: foc_stop first\r\n");
+                }
+                self.pos_pd = swing::Gains { kp, kd };
+                return write!(
+                    out,
+                    "pos_kp={}.{:03} pos_kd={}.{:03}\r\n",
+                    kp / 1000,
+                    kp % 1000,
+                    kd / 1000,
+                    kd % 1000
+                );
             }
             _ if self.mode != Mode::Idle => return out.write_str("error: foc_stop first\r\n"),
             Experiment(on) => {
@@ -472,6 +496,7 @@ impl Motor {
                 self.timing = timing;
                 self.stop(board);
                 self.offset = None;
+                self.pos_zero = None;
                 self.aligned = false;
                 self.sensors.zero = None;
                 if !board.pwm_init(self.timing) {
@@ -512,14 +537,20 @@ impl Motor {
                 self.direction = dir;
             }
             _ if self.pairs == 0 => return out.write_str("error: run pwm_init first\r\n"),
+            PosZero | Start(..) if self.transfer.is_some() => {
+                return out.write_str("error: I2C cleanup in progress\r\n");
+            }
+            PosZero => {
+                self.pos_zero = None;
+                self.mode = Mode::PosZero;
+                self.next_angle = board.ticks();
+                return out.write_str("Reading pendulum position, outputs disabled\r\n");
+            }
             Offset(n) => {
                 self.aligned = false;
                 self.offset = Some(((i64::from(n) * i64::from(TURN) + 18000) / 36000) as i32)
             }
             Start(rpm, percent) => {
-                if self.transfer.is_some() {
-                    return out.write_str("error: I2C cleanup in progress\r\n");
-                }
                 return self.begin_open_loop(board, rpm, percent, out);
             }
             _ if self.sensors.trip == 0 => {
@@ -542,6 +573,10 @@ impl Motor {
                 return Ok(());
             }
             Test(tenths) => return self.begin_test(board, tenths, out),
+            // 振り子は実験モードでも実測済みの手動オフセットで静止始動できる。
+            Swing(..) if self.offset.is_none() => {
+                return out.write_str("error: set foc_dir and foc_offset first\r\n");
+            }
             Current(_) if self.experiment && !self.aligned => {
                 return out.write_str("error: run foc_align first\r\n");
             }
@@ -554,12 +589,22 @@ impl Motor {
             Current(_) | Trial(_) if self.offset.is_none() => {
                 return out.write_str("error: run foc_align first\r\n");
             }
+            Swing(deg, seconds) => {
+                let Some(zero) = self.pos_zero else {
+                    return out.write_str("error: run foc_pos_zero first\r\n");
+                };
+                self.swing = Some(swing::Swing::new(zero, deg, seconds));
+                self.begin_feedback(Mode::Current, 0, board.ticks());
+                return write!(
+                    out,
+                    "Swing +/-{deg} deg, period={seconds} s, foc_stop or Ctrl+C\r\n"
+                );
+            }
             Align(n) | Current(n) | Trial(n) => {
                 if n.abs() >= self.sensors.trip && !(self.experiment && matches!(cmd, Current(_))) {
                     return out.write_str("error: target must be below trip current\r\n");
                 }
-                self.trial = trial::Trial::default();
-                if matches!(cmd, Align(_)) {
+                let mode = if matches!(cmd, Align(_)) {
                     self.offset = None;
                     self.aligned = false;
                     self.align = Alignment {
@@ -568,20 +613,26 @@ impl Motor {
                         max: i32::MIN,
                         ..Alignment::default()
                     };
-                    self.mode = Mode::Align;
+                    Mode::Align
                 } else if matches!(cmd, Trial(_)) {
-                    self.mode = Mode::Trial;
+                    Mode::Trial
                 } else {
-                    self.mode = Mode::Current;
-                }
-                self.target = n;
-                self.stats = AdcStats::default();
-                self.next_angle = board.ticks();
-                self.fault = None;
+                    Mode::Current
+                };
+                self.begin_feedback(mode, n, board.ticks());
                 return write!(out, "{:?} {n} mA, foc_stop or Ctrl+C\r\n", self.mode);
             }
         }
         out.write_str("OK\r\n")
+    }
+
+    fn begin_feedback(&mut self, mode: Mode, target: i32, now: u64) {
+        self.mode = mode;
+        self.target = target;
+        self.trial = trial::Trial::default();
+        self.stats = AdcStats::default();
+        self.next_angle = now;
+        self.fault = None;
     }
 
     pub fn poll(
@@ -707,6 +758,14 @@ impl Motor {
             if let Some(raw) = self.read_angle(board, now, reply)? {
                 let delta = (raw - self.raw + COUNTS / 2).rem_euclid(COUNTS) - COUNTS / 2;
                 self.raw = raw;
+                if self.mode == Mode::PosZero {
+                    if !board.phases_low(false) {
+                        return Err(Fault::Pwm);
+                    }
+                    self.pos_zero = Some(raw);
+                    self.mode = Mode::Idle;
+                    return Ok(Some("Position zero recorded, outputs disabled"));
+                }
                 if self.stage == Stage::Off {
                     self.begin_hold(board)?;
                     self.next_angle = self.ready_at;
@@ -740,6 +799,17 @@ impl Motor {
                         return Ok(Some("Aligned, outputs disabled. See foc_info"));
                     }
                 }
+                // PWM 開始時の再取得を時刻 0 とし、以降は新しい機械角ごとに Iq を更新。
+                if let Some(swing) = &mut self.swing {
+                    let limit = if self.experiment {
+                        10000
+                    } else {
+                        i64::from(self.sensors.trip - 1)
+                    };
+                    self.target = swing
+                        .update(raw, delta, self.direction, self.pos_pd)
+                        .clamp(-limit, limit) as i32;
+                }
             }
         }
         if self.stage != Stage::Pwm || now < self.next {
@@ -762,6 +832,7 @@ impl Motor {
         // 孤立した異常値で積分器を動かさず、比較値を保持する。
         if !self.experiment && self.mode == Mode::Current && matches!(self.sum_errors, 1 | 2) {
             self.record_cycle(board.ticks(), deadline);
+            self.trace_swing_cycle(false);
             return Ok(None);
         }
         if self.mode == Mode::Align {
@@ -828,6 +899,7 @@ impl Motor {
         self.step_current(theta);
         if board.write_phases_before(self.duty, old_duty, deadline) {
             self.record_cycle(board.ticks(), deadline);
+            self.trace_swing_cycle(true);
         } else {
             (
                 self.reference,
@@ -854,6 +926,7 @@ impl Motor {
         }
         // 遅れた分を連続実行せず、次の周期境界まで最後の三相出力を維持する。
         self.record_cycle(now, next);
+        self.trace_swing_cycle(false);
         self.current_missed = true;
         self.hold_polls = 0;
         Ok(())
@@ -1072,7 +1145,10 @@ impl Motor {
             0x30 if self.experiment && self.mode == Mode::OpenLoop => {}
             // MD=1, ML=1, MH=0。実験モードでは弱磁界でも取得できた角度を使う。
             0x30 if self.experiment
-                && matches!(self.mode, Mode::Current | Mode::Trial | Mode::Align) =>
+                && matches!(
+                    self.mode,
+                    Mode::Current | Mode::Trial | Mode::Align | Mode::PosZero
+                ) =>
             {
                 if !self.weak_seen {
                     self.weak_warning = true;
