@@ -1,0 +1,43 @@
+# Python
+myenv/
+__pycache__/
+*.pyc
+
+# VSCode
+.vscode/
+
+# Log
+log_gowin/
+
+# 3D
+*.stl
+
+# Build
+build/
+sim_build/
+results.xml
+
+# Paralell
+parallel_run/
+
+# FPGA
+*.vvp
+*.vcd
+*.fst
+
+# Compiler
+*.o
+*.elf
+*.bin
+*.mem
+*.S
+
+# RUST
+*.dump
+
+# nextpnr / synthesis generated files
+**/build_nextpnr*/
+
+# codex
+**/tests/
+
