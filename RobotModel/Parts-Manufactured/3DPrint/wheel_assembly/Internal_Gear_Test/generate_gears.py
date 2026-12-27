@@ -40,19 +40,32 @@ PARAMETERS = [
     ("CenterDistance", "=RingPitch - PinionPitch", "Shaft spacing"),
     ("Reduction", "=RingTeeth / PinionTeeth", "Input / output speed"),
 ]
+MOTOR_PARAMETERS = [
+    ("MotorFlangeDiameter", "25 mm", "Twice pendulum end radius"),
+    ("MotorFlangeThickness", "5.5 mm", "Pendulum thickness beyond teeth"),
+    ("MotorPCD", "12 mm", "2208-100T rotor, three holes at 120 deg"),
+    ("MotorHoleDiameter", "2.3 mm", "M2 clearance"),
+    ("MotorHeadDiameter", "4.6 mm", "Pendulum head and driver clearance"),
+    ("MotorWebThickness", "3.4 mm", "M2x6 seat to rotor face"),
+    ("BossReliefDiameter", "9.4 mm", "Rotor boss clearance"),
+    ("BossReliefDepth", "2.2 mm", "Straight part of boss clearance"),
+]
 
 
-def dimensions(doc, values):
+def dimensions(doc, values, with_pinion):
     sheet = doc.addObject("Spreadsheet::Sheet", "Dimensions")
     for col, label, width in zip("ABC", ("Parameter", "Value", "Description"), (175, 110, 340)):
         sheet.set(col + "1", label)
         sheet.setColumnWidth(col, width)
-    for i, (name, value, note) in enumerate(PARAMETERS, 2):
+    rows = PARAMETERS + MOTOR_PARAMETERS if with_pinion else PARAMETERS
+    for i, (name, value, note) in enumerate(rows, 2):
         sheet.set(f"A{i}", name)
         sheet.set(f"B{i}", str(values.get(name, value)))
         sheet.setAlias(f"B{i}", name)
         sheet.set(f"C{i}", note)
     sheet.setBackground("B2:B18", (0.83, 0.94, 1.0))
+    if with_pinion:
+        sheet.setBackground("B23:B30", (0.83, 0.94, 1.0))
     doc.recompute()
     return sheet
 
@@ -125,6 +138,44 @@ def flange(doc, blank):
     return boolean(doc, "Cut", "PendulumFlange", blank, pattern)
 
 
+def motor_flange(doc, pinion):
+    top = "Dimensions.GearWidth + Dimensions.MotorFlangeThickness"
+    disk = cylinder(doc, "MotorFlange", "Dimensions.MotorFlangeDiameter / 2",
+                    "Dimensions.MotorFlangeThickness", "Dimensions.GearWidth")
+    # Match the pendulum R2.5 on the rotor side. Leave a flat land over
+    # the tooth tips by limiting the opposite round to R1.
+    rounded = doc.addObject("Part::Fillet", "FlangeRounds")
+    rounded.Base = disk
+    rounded.Edges = [(2, 1., 1.), (3, 2.5, 2.5)]
+    rounded.Visibility = False
+    blank = boolean(doc, "Fuse", "FlangedPinion", pinion, rounded)
+
+    # Print motor face down. A 45 degree roof joins the boss pocket to the bore.
+    floor = top + " - Dimensions.BossReliefDepth"
+    relief = cylinder(doc, "BossRelief", "Dimensions.BossReliefDiameter / 2",
+                      "Dimensions.BossReliefDepth + 1 mm", floor)
+    taper = doc.addObject("Part::Cone", "BoreTransition")
+    taper.setExpression("Radius1", "Dimensions.ShaftDiameter / 2")
+    taper.setExpression("Radius2", "Dimensions.BossReliefDiameter / 2")
+    taper.setExpression("Height", "Radius2 - Radius1")
+    taper.setExpression("Placement.Base.z", floor + " - Height")
+    taper.Visibility = False
+    pocket = boolean(doc, "Fuse", "BossTool", relief, taper)
+    blank = boolean(doc, "Cut", "RotorSeat", blank, pocket)
+
+    hole = cylinder(doc, "MotorHole", "Dimensions.MotorHoleDiameter / 2",
+                    top + " + 2 mm", "-1 mm")
+    head = cylinder(doc, "MotorHead", "Dimensions.MotorHeadDiameter / 2",
+                    top + " - Dimensions.MotorWebThickness + 1 mm", "-1 mm")
+    for obj in (hole, head):
+        obj.setExpression("Placement.Base.x", "Dimensions.MotorPCD / 2")
+    tool = boolean(doc, "Fuse", "MotorTool", hole, head)
+    pattern = Draft.make_polar_array(tool, number=3, axis=V(0, 0, 1), use_link=False)
+    pattern.Label = "2208-100T rotor mounting holes"
+    pattern.Visibility = False
+    return boolean(doc, "Cut", "MotorMount", blank, pattern)
+
+
 def gear(doc, name, internal, assembly):
     profile = teeth(doc, internal)
     if internal:
@@ -139,8 +190,8 @@ def gear(doc, name, internal, assembly):
         # Limit any Bezier endpoint overshoot to the specified addendum radius.
         limit = cylinder(doc, "TipCircle", "Dimensions.PinionPitch + Dimensions.Module",
                          "Dimensions.GearWidth + 2 mm", "-1 mm")
-        blank = boolean(doc, "Common", "LimitedTips", profile, limit)
-    height = "Dimensions.HubThickness" if internal else "Dimensions.GearWidth"
+        blank = motor_flange(doc, boolean(doc, "Common", "LimitedTips", profile, limit))
+    height = "Dimensions.HubThickness" if internal else "Dimensions.GearWidth + Dimensions.MotorFlangeThickness"
     bore = cylinder(doc, "RingBore" if internal else "PinionBore",
                     "Dimensions.ShaftDiameter / 2", height + " + 2 mm", "-1 mm")
     result = boolean(doc, "Cut", name, blank, bore)
@@ -174,14 +225,27 @@ def verify(doc, parts):
         x, z = (s.CenterDistance.Value, plate + .2) if len(parts) == 2 and not internal else (0, 0)
         bounds = shape.optimalBoundingBox(False)
         assert abs(bounds.ZMin - z) < 1e-5
-        assert abs(bounds.ZMax - z - width - (plate if internal else 0)) < 1e-5
+        top = width + (plate if internal else s.MotorFlangeThickness.Value)
+        assert abs(bounds.ZMax - z - top) < 1e-5
         r = s.ShaftDiameter.Value / 2
         circles = [e.Curve for e in shape.Edges if e.isClosed() and isinstance(e.Curve, Part.Circle)]
-        for h in (0, s.HubThickness.Value if internal else width):
+        bore_end = s.HubThickness.Value
+        if not internal:
+            boss = s.BossReliefDiameter.Value / 2
+            bore_end = top - s.BossReliefDepth.Value - (boss - r)
+            web = s.MotorWebThickness.Value
+            head = s.MotorHeadDiameter.Value / 2
+            pitch_radius = s.MotorPCD.Value / 2
+            assert boss > r and bore_end > 0 and s.BossReliefDepth.Value < web < top
+            assert pitch_radius > boss + s.MotorHoleDiameter.Value / 2
+            assert pitch_radius - head > max(r, boss - (web - s.BossReliefDepth.Value))
+            assert pitch_radius + head < s.PinionPitch.Value - 1.25 * s.Module.Value
+            assert s.MotorFlangeDiameter.Value / 2 - 1 >= s.PinionPitch.Value + s.Module.Value
+        for h in (0, bore_end):
             assert any((c.Location - V(x, 0, z + h)).Length < 1e-6
                        and abs(c.Radius - r) < 1e-6 for c in circles)
         print(name, "finished bore radius", r)
-        for h in (.01, (s.HubThickness.Value if internal else width) - .01):
+        for h in (.01, bore_end - .01):
             assert not shape.isInside(V(x + r - .01, 0, z + h), 1e-7, True)
             assert shape.isInside(V(x + r + .01, 0, z + h), 1e-7, True)
         pitch = (s.RingPitch if internal else s.PinionPitch).Value
@@ -228,8 +292,8 @@ def main(output_dir=None, overrides=None):
     out = Path(output_dir or os.environ.get("GEAR_OUTPUT", HERE)).resolve()
     out.mkdir(parents=True, exist_ok=True)
     values = overrides or {}
-    if set(values) - {row[0] for row in PARAMETERS[:15]}:
-        raise ValueError("Use the fifteen input names from Dimensions")
+    if set(values) - {row[0] for row in PARAMETERS[:15] + MOTOR_PARAMETERS}:
+        raise ValueError("Use input names from Dimensions")
     ring, pinion = "Internal_Gear", "Pinion_Gear"
     files = [n + ".FCStd" for n in (ring, pinion, ASSEMBLY)] + [n + ".stl" for n in (ring, pinion)]
     with TemporaryDirectory() as work:
@@ -238,7 +302,7 @@ def main(output_dir=None, overrides=None):
             parts = [(ring, True), (pinion, False)] if assembly else [(title, title == ring)]
             doc = App.newDocument(title)
             try:
-                dimensions(doc, values)
+                dimensions(doc, values, title != ring)
                 for name, internal in parts:
                     obj = gear(doc, name, internal, assembly)
                 verify(doc, parts)

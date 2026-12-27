@@ -13,21 +13,24 @@ HERE = Path(__file__).resolve().parent
 
 
 def contour(path, internal):
-    # Top faces of these straight extrusions give the full working contours.
+    # Use the exposed tooth ends, opposite the plate and motor flange.
     mesh = np.fromfile(path, dtype="3f4,(3,3)f4,u2", offset=84)["f1"].astype(float)
-    top = 13 if internal else 10
-    assert mesh[:, :, 2].min() == 0 and mesh[:, :, 2].max() == top
+    top = 13 if internal else 15.5
+    assert mesh[:, :, 2].min() == 0 and np.isclose(mesh[:, :, 2].max(), top)
     points = mesh.reshape(-1, 3)
     radii = np.linalg.norm(points[:, :2], axis=1)
-    dims = [(1.75, 0, 10)]
+    dims = [(1.75, 0, 10 if internal else 10.35)]
     if internal:
         dims.extend([(5, 3, 10), (45, 0, 13)])
+    else:
+        dims.extend([(4.7, 13.3, top), (12.5, 11, 13)])
     for radius, z0, z1 in dims:
         z = points[np.abs(radii - radius) < .0001, 2]
-        assert z.min() == z0 and z.max() == z1
-    triangles = mesh[(mesh[:, :, 2] == top).all(axis=1), :, :2]
+        assert np.allclose([z.min(), z.max()], [z0, z1])
+    triangles = mesh[(mesh[:, :, 2] == (top if internal else 0)).all(axis=1), :, :2]
     face = sh.coverage_union_all(sh.polygons(triangles))
-    assert face.geom_type == "Polygon" and face.is_valid and len(face.interiors) == 1
+    assert face.geom_type == "Polygon" and face.is_valid
+    assert len(face.interiors) == (1 if internal else 4)
     xy = np.array((face.interiors[0] if internal else face.exterior).coords)
     pitch, count, low, high = (40, 80, 39, 41.25) if internal else (10, 20, 8.75, 11)
     r = np.linalg.norm(xy, axis=1)
@@ -98,6 +101,44 @@ def check_mount(directory, head_diameter=3.8, head_height=1.4):
         assert shape.common(spindle).Volume < 1e-7
     print("M3, M2 and driver envelopes clear, head top", 1.6 + head_height)
     assert 30 - 11 > 6 + 2.3 and 3.2 - (1.6 + head_height) >= .2 - 1e-6
+
+    # Use the direct-drive pendulum interface for the 100T. The 80T CAD
+    # separately checks the bolt pattern and rotor face, not the 100T boss.
+    pin = read(directory / "Pinion_Gear.FCStd", "Pinion_Gear")
+    top = 15.5
+    seat = top - 3.4
+    motor.rotate(V(), V(1, 0, 0), 180)
+    motor.translate(V(0, 0, top + 24.25))
+    assert centers == opening_centers(motor, top, 1)
+    assert centers == opening_centers(pin, top, 1.15) == opening_centers(pin, seat, 1.15)
+    assert centers == opening_centers(pin, 0, 2.3) == opening_centers(pin, seat, 2.3)
+    assert centers == opening_centers(arm, -3.4, 1.15) == opening_centers(arm, -3.4, 2.3)
+    for shape, z in ((arm, 0), (pin, top)):
+        for h in (z, z - 2.2):
+            assert any(e.isClosed() and isinstance(e.Curve, Part.Circle)
+                       and (e.Curve.Location - V(0, 0, h)).Length < 1e-6
+                       and abs(e.Curve.Radius - 4.7) < 1e-6 for e in shape.Edges)
+    assert pin.common(motor).Volume < 1e-7 and pin.distToShape(motor)[0] < 1e-6
+    boss = Part.makeCylinder(4.5, 1.8, V(0, 0, top), V(0, 0, -1))
+    assert pin.distToShape(boss)[0] > .2 - 1e-6
+    for x, y in centers:
+        screw = Part.makeCylinder(1, 6, V(x, y, seat))
+        head = Part.makeCylinder(head_diameter / 2, head_height, V(x, y, seat), V(0, 0, -1))
+        driver = Part.makeCylinder(2.2, seat, V(x, y, seat - head_height), V(0, 0, -1))
+        fixing = Part.makeCompound([screw, head, driver])
+        assert pin.common(fixing).Volume < 1e-7 and boss.distToShape(fixing)[0] > 0
+        assert motor.common(screw).Volume < 1e-7
+        assert head.BoundBox.ZMin >= 0 and abs(screw.BoundBox.ZMax - top - 2.6) < 1e-6
+    # The complete disk stays above the ring at every input angle.
+    mounted = read(directory / "Internal_Gear_Assembly.FCStd", "Pinion_Gear")
+    assert abs(mounted.Volume - pin.Volume) < 1e-6
+    assert (mounted.Placement.Base - V(30, 0, 3.2)).Length < 1e-6
+    flange_bottom = min(e.Curve.Location.z for e in mounted.Edges
+                        if e.isClosed() and isinstance(e.Curve, Part.Circle)
+                        and abs(e.Curve.Radius - 11.5) < 1e-6)
+    gap = flange_bottom - ring.optimalBoundingBox(False).ZMax
+    assert abs(gap - .2) < 1e-6
+    print("Rotor interface and M2x6 clear, flange to ring gap", gap)
 
 
 def main(directory=HERE):
