@@ -28,8 +28,9 @@ SUPPORT = [
     ("TrayHeight", 18, "ギア収納部高さ"),
     ("ArmWidth", 50, "外装幅"),
     ("ArmDepth", 16, "縦柱の厚さ"),
-    ("AxleHeight", 15, "下端から車軸まで"),
-    ("MountPitch", 20, "M3 穴ピッチ"),
+    ("TireTopGap", 5, "タイヤ上端とトレー下面の隙間"),
+    ("MountPitchMin", 19, "M3 長穴の最小ピッチ"),
+    ("MountPitchMax", 23, "M3 長穴の最大ピッチ"),
     ("MountBore", 3.2, "M3 通し径"),
     ("AxleBore", 10, "モーター軸逃げ径"),
     ("MotorWeb", 6, "モーター締結部残厚"),
@@ -45,6 +46,20 @@ SUPPORT = [
     ("LidThickness", 1.6, "着脱カバー厚さ"),
     ("WheelWidth", 27, "タイヤ幅"),
     ("TireDiameter", 66, "タイヤ径"),
+]
+TRUSS = [
+    ("TrussDepth", 1.8, "両面のモーター周辺の掘り込み深さ"),
+    ("TrussTopDepth", .3, "両面のサーボ収納部の掘り込み深さ"),
+]
+CABLE = [
+    ("LeadX", 15.5, "上面配線口の中心 X"),
+    ("LeadWidth", 6, "上面配線口の幅 X"),
+    ("LeadDepth", 9.5, "上面配線口の奥行 Y"),
+]
+DRIVE = [
+    ("MountPitch", 20, "2208-80T 固定ねじピッチ"),
+    ("MotorThickness", 25, "2208-80T 取付面間（ボスを除く）"),
+    ("RotorFaceY", "=MotorY + MotorThickness", "ホイール取付面"),
 ]
 CASE = [
     ("BodyWidth", 23, "サーボ本体幅"),
@@ -97,6 +112,7 @@ LAYOUT = [
     ("ServoZ", "=GearZ - CollarTop - 0.2 mm", "サーボ底面"),
     ("SeatZ", "=ServoZ + EarLevel", "フランジ座面"),
     ("SideGap", "=-MotorY - WheelWidth / 2", "タイヤ側面の隙間"),
+    ("AxleHeight", "=FloorZ - TireTopGap - TireDiameter / 2", "下端から車軸まで"),
 ]
 STEEL, DARK, GRAPHITE = "b9c5d0", "303846", "485364"
 BRASS, ORANGE, BLUE = "cc9150", "f49a28", "2362ac"
@@ -106,9 +122,9 @@ class Model:
     def __init__(self, title, values):
         self.doc = self.parent = App.newDocument(title)
         self.assembly = title == ASM
-        groups = {ARM: [SUPPORT, CASE, PAIR, LAYOUT], SERVO: [CASE, SPLINE], COVER: [SUPPORT, PAIR],
+        groups = {ARM: [SUPPORT, CASE, PAIR, LAYOUT, CABLE, TRUSS], SERVO: [CASE, SPLINE], COVER: [SUPPORT, PAIR, CABLE],
                   SMALL: [PAIR, SPLINE, PINION], LARGE: [PAIR, GEAR],
-                  ASM: [MOTION, SUPPORT, CASE, PAIR, SPLINE, PINION, GEAR, LAYOUT]}
+                  ASM: [MOTION, SUPPORT, CASE, PAIR, SPLINE, PINION, GEAR, LAYOUT, CABLE, DRIVE, TRUSS]}
         sheet = self.doc.addObject("Spreadsheet::Sheet", "Dimensions")
         for col, label, width in zip("ABC", ["Parameter", "Value", "説明"], [150, 120, 260]):
             sheet.set(col + "1", label)
@@ -235,6 +251,12 @@ def chambers(m, name, main_radius, tail_radius, bottom, height):
                        lambda p, e: e.BoundBox.ZLength > 1 and p.y < -1)
 
 
+def lead_passage(m, stock, bottom):
+    duct = m.box("LeadDuct", "LeadX-LeadWidth/2", "-Spacing-LeadDepth/2", bottom,
+                 "LeadWidth", "LeadDepth", "ArmHeight")
+    return m.cut("LeadPassage", stock, m.fillet("DuctCorners", duct, 1.5))
+
+
 def cover(m):
     lid = housing(m, "ArmHeight-LidThickness", "LidThickness")
     lid = round_edges(m, lid, "RolledEdge", .7,
@@ -251,6 +273,7 @@ def cover(m):
     rim = m.cut("Bezel", m.cyl("BezelOuter", 7.5, 2, "ArmHeight-0.4 mm", 0, "-Spacing"),
                 m.cyl("BezelInner", 6.5, 3, "ArmHeight-1 mm", 0, "-Spacing"))
     lid = lid_screws(m, m.cut("PinionBezel", lid, rim), True)
+    lid = lead_passage(m, lid, "ArmHeight-LidThickness-1 mm")
     if not m.assembly:
         m.locate(lid, 0, 0, "LidThickness-ArmHeight")
     return m.finish(lid, COVER, DARK)
@@ -265,7 +288,8 @@ def side_ribs(m, stock):
             tool.Polygon, tool.Circumradius = 3, 5.8
             m.expr(tool, "Height", "RibDepth+1 mm")
             sign = 1 if i % 2 else -1
-            m.locate(tool, x, f"-Spacing-({sign} mm)", f"AxleHeight+{3+8*i} mm")
+            # Keep the pockets on the post, clear of the servo flange and lead duct.
+            m.locate(tool, x, f"-Spacing-({sign} mm)", 18+8*i)
             tool.Placement = App.Placement(
                 V(), App.Rotation(V(0, sign, 0), V(0, 0, sign), V(1, 0, 0), "ZXY"))
             rounded = m.fillet("RibRoots", tool, .95, (1, 2, 5))
@@ -273,15 +297,74 @@ def side_ribs(m, stock):
     return stock
 
 
-def face_panel(m, stock):
-    # Shallow reveal around the drive mounting face, below the servo pocket.
-    def panel(name, inset, depth, radius):
-        tool = m.box(name, f"-ArmWidth/2+{inset} mm", "MotorY-ArmDepth-1 mm",
-                     inset, f"ArmWidth-{2*inset} mm", depth, f"ServoZ-{5+2*inset} mm")
-        return m.fillet(name+"Rounds", tool, radius, (2, 4, 6, 8))
-    border = m.cut("PanelOutline", panel("Surround", 3.5, 1.8, 11.1),
-                   panel("Inset", 4.7, 2.5, 9.9))
-    return m.cut("FaceReveal", stock, border)
+def face_truss(m, stock, tire_side):
+    # Rounded triangular recesses leave the diagonal ribs flush with the post.
+    cutters = []
+
+    def pocket(points, depth="TrussDepth"):
+        profile = m.new("Polygon", "TrussProfile")
+        profile.Close = True
+        profile.Nodes = [V(x, 0, z) for x, z in points]
+        y = "MotorY-"+depth if tire_side else "MotorY-ArmDepth-1 mm"
+        m.locate(profile, 0, y, 0)
+        tool = m.new("Extrusion", "TrussPocket")
+        tool.Base, tool.Dir, tool.Solid = profile, V(0, 1, 0), True
+        m.expr(tool, "LengthFwd", depth+"+1 mm")
+        cutters.append(m.fillet("TrussRounds", tool, 1.1, (1, 2, 5)))
+
+    if tire_side:
+        # Wrap the diagonals around the motor flange, following the rounded heel.
+        pocket([(-6, 3.6), (6, 3.6), (0, 8.6)])
+        flank = [
+            [(2.9, 8.5), (9.4, 3.6), (14.2, 11.5)],
+            [(11.9, 4.4), (18.6, 7.6), (21.1, 17.8)],
+            [(13.6, 13.3), (20.5, 18.8), (15.9, 23)],
+            [(21, 21), (21, 28), (17, 24.5)],
+            [(13.4, 34.2), (20.5, 30.2), (15.7, 26)],
+            [(8.8, 38.1), (21, 33), (21, 38.1)],
+        ]
+        for s in (-1, 1):
+            for triangle in flank:
+                pocket([(s*x, z) for x, z in triangle])
+    else:
+        # Leave a solid band across the rear for the axle and counterbores.
+        pocket([(-8, 3.6), (8, 3.6), (0, 17.2)])
+        for s in (-1, 1):
+            pocket([(s*1.4, 17.2), (s*17.4, 17.2), (s*9.4, 3.6)])
+            pocket([(s*20.2, 17.2), (s*18.6, 5.8), (s*12.2, 3.6)])
+        for i in range(-2, 3):
+            x = i*7.6
+            base, tip = (30.6, 38) if i % 2 == 0 else (38, 30.6)
+            pocket([(x-5.8, base), (x+5.8, base), (x, tip)])
+
+    # Both servo walls are 1.3 mm thick. Stop short of the inside elbow.
+    top = 53.5 if tire_side else 58.5
+    pocket([(-8.2, top), (8.2, top), (0, 40.5)], "TrussTopDepth")
+    for s in (-1, 1):
+        pocket([(s*1.4, 40.5), (s*17.8, 40.5), (s*9.6, top)], "TrussTopDepth")
+        pocket([(s*20.6, 40.5), (s*20.6, top), (s*12.4, top)], "TrussTopDepth")
+
+    pattern = m.new("Compound", "TrussPattern")
+    pattern.Links = cutters
+    if tire_side:
+        # Preserve the flat seat even when the axle height changes.
+        seat = m.cyl("MotorSeat", 15.5, "ArmDepth+2 mm", "AxleHeight",
+                     0, "MotorY-ArmDepth-1 mm", True)
+        pattern = m.cut("SeatClearance", pattern, seat)
+        return m.cut("TireSideTruss", stock, pattern)
+    return m.cut("RearTruss", stock, pattern)
+
+
+def motor_slot(m, name, sign, diameter, depth):
+    # Sweep each round end by half the difference in bolt pitches.
+    y = "MotorY-ArmDepth-1 mm"
+    left = "-MountPitchMax/2" if sign < 0 else "MountPitchMin/2"
+    right = "-MountPitchMin/2" if sign < 0 else "MountPitchMax/2"
+    bridge = m.box(name+"Web", left, y, "AxleHeight-("+diameter+")/2",
+                   "(MountPitchMax-MountPitchMin)/2", depth, diameter)
+    ends = [m.cyl(name+"End", diameter+"/2", depth, "AxleHeight", x, y, True)
+            for x in (left, right)]
+    return m.join(name, bridge, *ends)
 
 
 def knuckle(m):
@@ -301,9 +384,9 @@ def knuckle(m):
                         and abs(p.z-m.doc.Dimensions.FloorZ.Value) < .001 and e.Length > 30)
     bay = chambers(m, "Bay", "ArmWidth/2-RimWall", "13 mm-RimWall", "DeckZ", "TrayHeight")
     stock = m.cut("OpenTray", stock, bay)
-    stock = m.join("BearingBoss", stock, m.cyl("Boss", 9, 5, "FloorZ-4 mm"))
-    stock = m.cut("Journal", stock, m.cyl("InnerRaceSpace", 3.25, 14, "FloorZ-5 mm"),
-                  m.cyl("BottomSeat", "BearingSeat/2", 4, "FloorZ-5 mm"),
+    # Both bearings sit flush in the tray, leaving the underside flat over the tire.
+    stock = m.cut("Journal", stock, m.cyl("InnerRaceSpace", 3.25, 9, "FloorZ-1 mm"),
+                  m.cyl("BottomSeat", "BearingSeat/2", 4, "FloorZ-1 mm"),
                   m.cyl("TopSeat", "BearingSeat/2", 4, "DeckZ-3 mm"))
     for name, span, bottom in (("FlangePocket", "EarWidth", "SeatZ"),
                                ("BodyPocket", "BodyWidth", "ServoZ-3 mm")):
@@ -311,27 +394,26 @@ def knuckle(m):
         tool = m.box(name, f"ServoX-{span}/2-{gap}", "-Spacing-BodyDepth/2-ServoGap",
                      bottom, span + "+2*" + gap, "BodyDepth+2*ServoGap", "ArmHeight")
         stock = m.cut("ServoWell", stock, tool)
-    # Low tunnel on the output end of the case. Room for the lead below the ear.
-    wire = m.box("CableExit", "EndOffset", "-Spacing-3 mm", "ServoZ-2 mm",
-                 "ArmWidth/2", 6, 10)
+    # Route below the ear pilot, then up through the solid shoulder outside the gears.
+    wire = m.box("CableTunnel", "EndOffset", "-Spacing-LeadDepth/2", "ServoZ-2 mm",
+                 "LeadX+LeadWidth/2-EndOffset", "LeadDepth", 10)
     wire = m.fillet("CableCorners", wire, 1.5, (9, 10, 11, 12))
     stock = m.cut("LeadPassage", stock, wire)
+    stock = lead_passage(m, stock, "ServoZ")
     for sign in ("-", "+"):
         hole = m.cyl("PilotDrill", "Pilot/2", 8, "SeatZ-7 mm",
                      "ServoX" + sign + "EarPitch/2", "-Spacing")
         stock = m.cut("EarSeat", stock, hole)
     stock = m.cut("AxleClearance", stock, m.cyl(
         "Axle", "AxleBore/2", "ArmDepth+2 mm", "AxleHeight", 0, "MotorY-ArmDepth-1 mm", True))
-    for sign in ("-", ""):
-        x = sign + "MountPitch/2"
-        drill = m.cyl("BoltDrill", "MountBore/2", "ArmDepth+2 mm", "AxleHeight",
-                      x, "MotorY-ArmDepth-1 mm", True)
-        recess = m.cyl("Driver", 3.5, "ArmDepth-MotorWeb+1 mm", "AxleHeight",
-                       x, "MotorY-ArmDepth-1 mm", True)
+    for sign in (-1, 1):
+        drill = motor_slot(m, "BoltDrill", sign, "MountBore", "ArmDepth+2 mm")
+        recess = motor_slot(m, "Driver", sign, "7 mm", "ArmDepth-MotorWeb+1 mm")
         stock = m.cut("MotorMount", stock, drill, recess)
     stock = lid_screws(m, stock, False)
     stock = side_ribs(m, stock)
-    stock = face_panel(m, stock)
+    stock = face_truss(m, stock, tire_side=False)
+    stock = face_truss(m, stock, tire_side=True)
     return m.finish(stock, ARM, GRAPHITE)
 
 
@@ -352,6 +434,18 @@ def serration(m, socket):
     solid.Base, solid.Dir, solid.Solid = profile, V(0, 0, 1), True
     m.expr(solid, "LengthFwd", "SocketDepth+1 mm" if socket else "ShaftTop-CollarTop")
     return solid
+
+
+def servo_lead(m):
+    # 3.8 x 1.5 ribbon with a quarter-turn bend of radius 4 at the centreline.
+    y, x, z = "-Spacing-1.9 mm", "LeadX-4 mm", "ServoZ+8.75 mm"
+    lead = m.box("Lead", "EndOffset", y, "ServoZ+4 mm", x+"-EndOffset", 3.8, 1.5)
+    outer = m.cyl("BendOuter", 4.75, 3.8, z, x, y, True)
+    inner = m.cyl("BendInner", 3.25, 5.8, z, x, y+"-1 mm", True)
+    quarter = m.box("Quarter", x, y+"-1 mm", z+"-5 mm", 5, 5.8, 5)
+    bend = m.op("Common", "LeadBend", m.cut("BendRing", outer, inner), quarter)
+    up = m.box("LeadUp", "LeadX-0.75 mm", y, z, 1.5, 3.8, "ArmHeight+10 mm-("+z+")")
+    m.finish(m.join("ServoLead", lead, bend, up), "Servo lead", "ef741e")
 
 
 def servo(m):
@@ -379,9 +473,7 @@ def servo(m):
         m.finish(part, label, color)
     if m.assembly:
         m.expr(spindle, "Placement.Rotation", "rotation(vector(0;0;1);Steer*Ratio)")
-        cable = m.box("Lead", "EndOffset", "-Spacing-1.9 mm", "ServoZ+4 mm",
-                      "ArmWidth/2-EndOffset+2 mm", 3.8, 1.5)
-        m.finish(cable, "SG90 lead", "ef741e")
+        servo_lead(m)
     return case
 
 
@@ -456,12 +548,12 @@ def fixture(m):
         m.finish(m.join("FrameScrew", head, bolt), "M3 gear screw", STEEL)
     ring(m, "CompressionTube", 3, 1.55, "FaceWidth+HubHeight", "GearZ", STEEL)
     ring(m, "TopShim", 2.25, 1.55, "FloorGap", "DeckZ", BRASS)
-    ring(m, "Spacer", 2.25, 1.55, 5, "FloorZ-1 mm", STEEL)
-    ring(m, "LowerShim", 2.25, 1.55, .7, "FloorZ-4.7 mm", BRASS)
-    for name, z in (("Upper", "DeckZ-3 mm"), ("Lower", "FloorZ-4 mm")):
+    ring(m, "Spacer", 2.25, 1.55, "DeckZ-FloorZ-6 mm", "FloorZ+3 mm", STEEL)
+    ring(m, "LowerShim", 2.25, 1.55, .7, "FloorZ-0.7 mm", BRASS)
+    for name, z in (("Upper", "DeckZ-3 mm"), ("Lower", "FloorZ")):
         ring(m, name+"Inner", 2.3, 1.5, 3, z, STEEL)
-    head = m.cyl("PinHead", 2.75, 3, "FloorZ-7.7 mm")
-    shaft = m.cyl("Pin", 1.5, 35, "FloorZ-4.7 mm")
+    head = m.cyl("PinHead", 2.75, 1.5, "FloorZ-2.2 mm")
+    shaft = m.cyl("Pin", 1.5, 30, "FloorZ-0.7 mm")
     m.finish(m.join("Kingpin", head, shaft), "M3 kingpin", STEEL)
     nut = m.new("Prism", "Locknut")
     nut.Polygon, nut.Circumradius, nut.Height = 6, 3.175, 4
@@ -470,13 +562,12 @@ def fixture(m):
 
 
 def motor(m):
-    for name, z in (("Upper", "DeckZ-3 mm"), ("Lower", "FloorZ-4 mm")):
+    for name, z in (("Upper", "DeckZ-3 mm"), ("Lower", "FloorZ")):
         ring(m, name+"Outer", 4, 2.3, 3, z, DARK)
     screw = m.cyl("ServoThread", .9, 4, "GearZ+SocketDepth-2.4 mm", 0, "-Spacing")
     head = m.cyl("ServoCap", 2, 1.5, "GearZ+SocketDepth+1.6 mm", 0, "-Spacing")
     m.finish(m.join("PinionScrew", head, screw), "Servo shaft screw", STEEL)
-    # Generic 20 mm pattern, axial motor with the rotor face at Y=+10.
-    body = m.cyl("StatorCase", 14, "-MotorY-12 mm", "AxleHeight", 0, "MotorY", True)
+    body = m.cyl("StatorCase", 14, 8, "AxleHeight", 0, "MotorY", True)
     for sign in ("-", ""):
         hole = m.cyl("Thread", 1.5, 6, "AxleHeight", sign+"MountPitch/2", "MotorY-1 mm", True)
         body = m.cut("Stator", body, hole)
@@ -498,20 +589,21 @@ def wheel(m):
     # Local origin on the axle. Rotor, wheel disk and rim rotate as one group.
     def disc(name, r, y, length, x=0, z=0):
         return m.cyl(name, r, length, z, x, y, True)
-    rotor = disc("Bell", 14, -11.6, 21.6)
-    rotor = m.join("Rotor", rotor, disc("Spigot", 4, 10, 1.5))
-    disk = m.cut("Web", disc("Disk", 23, 10, 3), disc("PilotBore", 4.3, 9, 5))
+    face = "RotorFaceY"
+    rotor = disc("Bell", 14, "MotorY+8.4 mm", "MotorThickness-8.4 mm")
+    rotor = m.join("Rotor", rotor, disc("Spigot", 4, face, 1.5))
+    disk = m.cut("Web", disc("Disk", 23, face, 3), disc("PilotBore", 4.3, face+"-1 mm", 5))
     for i in range(3):
         a = f"({120*i} deg)"
         x, z = "6 mm*cos("+a+")", "6 mm*sin("+a+")"
-        rotor = m.cut("RotorTap", rotor, disc("Thread", 1, 6, 5, x, z))
-        disk = m.cut("WebBolt", disk, disc("Clearance", 1.15, 9, 5, x, z))
-        shaft = disc("WheelBolt", 1, 7, 6, x, z)
-        head = disc("WheelHead", 1.9, 13, 1.6, x, z)
+        rotor = m.cut("RotorTap", rotor, disc("Thread", 1, face+"-5 mm", 6, x, z))
+        disk = m.cut("WebBolt", disk, disc("Clearance", 1.15, face+"-1 mm", 5, x, z))
+        shaft = disc("WheelBolt", 1, face+"-3 mm", 6, x, z)
+        head = disc("WheelHead", 1.9, face+"+3 mm", 1.6, x, z)
         m.finish(m.join("RimScrew", shaft, head), "M2 rim screw", DARK)
     for i in range(6):
         a = f"({60*i} deg)"
-        disk = m.cut("Window", disk, disc("Port", 5.4, 9, 5,
+        disk = m.cut("Window", disk, disc("Port", 5.4, face+"-1 mm", 5,
                      "15 mm*cos("+a+")", "15 mm*sin("+a+")"))
     m.finish(rotor, "Drive motor / rotor", BRASS)
     rim = m.cut("Barrel", disc("Drum", 26, -13, 26), disc("Bore", 21.5, -14, 28))
@@ -644,7 +736,7 @@ def write_stl(shape, path):
 def main(output_dir=HERE, overrides=None):
     """Generate all documents together. Spreadsheet values include their units."""
     values = overrides or {}
-    keys = {k for group in [SUPPORT, CASE, PAIR, SPLINE, PINION, GEAR]
+    keys = {k for group in [SUPPORT, CASE, PAIR, SPLINE, PINION, GEAR, CABLE, DRIVE, TRUSS]
             for k, value, _ in group if not str(value).startswith("=")}
     if set(values) - keys:
         raise ValueError(set(values) - keys)

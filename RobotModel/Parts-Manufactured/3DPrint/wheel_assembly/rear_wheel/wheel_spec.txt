@@ -2,38 +2,57 @@
 
 ### 1. ホイール仕様（Wheel Rim）
 
-対応タイヤ：TAMIYA SP-419 レーシングラジアルタイヤ
+基準形状：../steering_knuckle/Assembly.FCStd の Rolling 内の Wheel
+外周はストレート形状。旧リムのビード保持用の段差は含まない。
+TAMIYA SP-419 レーシングラジアルタイヤの装着・保持は未検証。
 
 Rim_Outer_Diameter      = 52.0 mm
-Rim_Center_Diameter     = 47.0 mm
 Rim_Inner_Diameter      = 43.0 mm
 Rim_Width               = 26.0 mm
-Rim_Flange_Height       =  2.5 mm
-Rim_Wall_Thickness      =  2.0 mm
+Rim_Wall_Thickness      =  4.5 mm
 
-### 2. モーター仕様（BLDC Motor）
+### 2. ホイールオフセット（Wheel Offset）
 
-使用モーター：2208 80T
+Wheel_Offset            =  5.0 mm  （+5.0 mm、リム幅中心から車輪外側へ）
+Web_Inset               =  5.0 mm  （リム外端からボルト頭の座面までの引っ込み量）
+Web_Thickness           =  3.0 mm  （モーター取付板の厚さ）
+
+リム幅中心からモーター取付面までの軸方向距離をオフセットとし、車輪外側を正とする。
+単品CADはリム外端を Z=0、モーター側を +Z とする。ボルト頭の座面は Z=5、
+モーター取付面は Z=8、リム幅中心は Z=13、リム内端は Z=26（単位 mm）。
+ホイールオフセット = 26 / 2 − (5 + 3) = +5.0 mm。
+FreeCADでは Dimensions の B5（WheelOffset）で設定し、WebInset は自動計算する。
+組立中立時は Y=13−Z。モーター取付面は Y=+5、ボルト頭の座面は Y=+8。
+
+### 3. モーター仕様（BLDC Motor）
+
+使用モーター：2208-80T
 
 Motor_Outer_Diameter    = 28.0 mm
-Motor_Height            = 26.0 mm
+Motor_Height            = 25.0 mm  （ステーター込み、位置決めボスを除く取付面間）
 
-### 3. 固定側フランジ仕様（Stator Flange）
+### 4. 固定側フランジ仕様（Stator Flange）
 
-Stator_Screw_Size       = M3
-Stator_Screw_Pitch_X    = 19.0 mm
-Stator_Screw_Pitch_Y    = 16.0 mm
+Stator_Screw_Size       = M3 × 2
+Stator_Screw_Pitch      = 20.0 mm  （支持部の長穴で19.0～23.0 mmに対応）
 
-### 4. 回転側フランジ仕様（Rotor Flange）
+### 5. 回転側フランジ仕様（Rotor Flange）
 
 Rotor_Screw_Size        = M2 × 3（120°間隔）
 Rotor_PCD               = 12.0 mm
 Rotor_Screw_Pitch       = 10.392304845 mm  （隣接穴の中心間、Rotor_PCD × √3 / 2）
-Rotor_Boss_Diameter     =  9.0 mm
-Rotor_Boss_Height       =  1.8 mm
+Rotor_Hole_Diameter     =  2.3 mm
+Rotor_Boss_Diameter     =  8.0 mm
+Rotor_Boss_Height       =  1.5 mm
+Boss_Hole               =  8.6 mm
 
-### 5. ホイール・モーター間クリアランス
+### 6. 取付板の丸窓（6個、60°間隔）
+
+Window_PCD              = 30.0 mm
+Window_Diameter         = 10.8 mm
+
+### 7. ホイール・モーター間クリアランス
 
 Radial_Clearance        =  7.5 mm
 
-ホイール中央部の内径43mmに対して、モーター外径は28mmとなるため、半径方向に7.5mmのスペースを確保できる。
+モーター側のリム内の深さは26−5−3=18 mm。固定側はリム内端から7 mm突出する。
