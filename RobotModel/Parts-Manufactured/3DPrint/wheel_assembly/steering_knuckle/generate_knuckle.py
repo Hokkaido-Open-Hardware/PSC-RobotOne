@@ -107,7 +107,7 @@ SPLINE = [
     ("RootDia", 4.1, "出力軸の谷径（仮定）"),
 ]
 PINION = [
-    ("SplineGap", .06, "セレーションの半径方向の逃げ"),
+    ("SplineGap", SPLINE_TEST_GAPS[0], "セレーションの半径方向の逃げ"),
     ("SocketDia", "=ShaftDia+2*SplineGap", "穴の大径"),
     ("SocketMinor", "=RootDia+2*SplineGap", "穴の小径"),
     ("SocketDepth", 2.3, "軸の差込深さ"),

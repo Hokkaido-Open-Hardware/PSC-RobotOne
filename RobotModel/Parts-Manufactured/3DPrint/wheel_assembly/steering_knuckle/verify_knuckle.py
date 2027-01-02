@@ -48,7 +48,10 @@ def mesh_sweep(folder, rear):
     for x, gap, ring in zip((-9, 0, 9), (.15, .25, .35), rings):
         check_teeth(ring, x, gap)
     pinion = base_face(folder/"Steering_Pinion.stl")
-    check_teeth(pinion.interiors[0], 0, .06)
+    check_teeth(pinion.interiors[0], 0, .15)
+    # Match the entire socket outline to the tested hole nearest the notch.
+    smallest = sh.LinearRing(np.asarray(rings[0].coords) + [9, 0])
+    assert sh.hausdorff_distance(pinion.interiors[0], smallest) < 1e-5
     sector = base_face(folder/"Steering_Gear.stl")
     wheel = base_face(rear/"wheel.stl", 34)
     drive = base_face(folder/"Drive_Pinion.stl", 10.5)
