@@ -1,58 +1,25 @@
-## Wheel Assembly — Mechanical Specifications
+## PSC-RobotOne rear wheel — 2208-80T 平行軸駆動
 
-### 1. ホイール仕様（Wheel Rim）
-
-基準形状：../steering_knuckle/Assembly.FCStd の Rolling 内の Wheel
-外周はストレート形状。旧リムのビード保持用の段差は含まない。
-TAMIYA SP-419 レーシングラジアルタイヤの装着・保持は未検証。
+単位 mm。単品Z=0は左リム端、+Zは歯車側。リムは従来の直胴形状。
+中心基準でウェブ左面+5、右面+8。旧ローター固定穴を廃止し、
+一体歯車とハブをφ3の回転軸にカラーで挟んで固定する。
 
 Rim_Outer_Diameter      = 52.0 mm
 Rim_Inner_Diameter      = 43.0 mm
 Rim_Width               = 26.0 mm
-Rim_Wall_Thickness      =  4.5 mm
-
-### 2. ホイールオフセット（Wheel Offset）
-
-Wheel_Offset            =  5.0 mm  （+5.0 mm、リム幅中心から車輪外側へ）
-Web_Inset               =  5.0 mm  （リム外端からボルト頭の座面までの引っ込み量）
-Web_Thickness           =  3.0 mm  （モーター取付板の厚さ）
-
-リム幅中心からモーター取付面までの軸方向距離をオフセットとし、車輪外側を正とする。
-単品CADはリム外端を Z=0、モーター側を +Z とする。ボルト頭の座面は Z=5、
-モーター取付面は Z=8、リム幅中心は Z=13、リム内端は Z=26（単位 mm）。
-ホイールオフセット = 26 / 2 − (5 + 3) = +5.0 mm。
-FreeCADでは Dimensions の B5（WheelOffset）で設定し、WebInset は自動計算する。
-組立中立時は Y=13−Z。モーター取付面は Y=+5、ボルト頭の座面は Y=+8。
-
-### 3. モーター仕様（BLDC Motor）
-
-使用モーター：2208-80T
-
-Motor_Outer_Diameter    = 28.0 mm
-Motor_Height            = 25.0 mm  （ステーター込み、位置決めボスを除く取付面間）
-
-### 4. 固定側フランジ仕様（Stator Flange）
-
-Stator_Screw_Size       = M3 × 2
-Stator_Screw_Pitch      = 20.0 mm  （支持部の長穴で19.0～23.0 mmに対応）
-
-### 5. 回転側フランジ仕様（Rotor Flange）
-
-Rotor_Screw_Size        = M2 × 3（120°間隔）
-Rotor_PCD               = 12.0 mm
-Rotor_Screw_Pitch       = 10.392304845 mm  （隣接穴の中心間、Rotor_PCD × √3 / 2）
-Rotor_Hole_Diameter     =  2.3 mm
-Rotor_Boss_Diameter     =  8.0 mm
-Rotor_Boss_Height       =  1.5 mm
-Boss_Hole               =  8.6 mm
-
-### 6. 取付板の丸窓（6個、60°間隔）
-
+Wheel_Offset            = 5.0 mm
+Web_Thickness           = 3.0 mm
 Window_PCD              = 30.0 mm
 Window_Diameter         = 10.8 mm
+Wheel_Bore              = 3.1 mm
+Drive_Module            = 1.0 mm
+Drive_Width             = 6.0 mm
+Drive_Gap               = 2.0 mm
+Drive_Backlash          = 0.20 mm
 
-### 7. ホイール・モーター間クリアランス
-
-Radial_Clearance        =  7.5 mm
-
-モーター側のリム内の深さは26−5−3=18 mm。固定側はリム内端から7 mm突出する。
+標準値は38歯、圧力角20°。基準円径38、歯先径40、歯底径35.5。
+歯部Z=28～34。左右キャリアの3×8×4軸受でホイールを両持ち支持。
+車軸はホイールと共に回転。タイヤは外径66、幅27、装着と保持は試作で要確認。
+左リム端に水色の別体リング wheel_trim を接着。外径49.3、内径45.7、厚さ1.4。
+取付溝は深さ1.2、内外の半径方向の逃げは各0.12。
+ピニオン、軸間、印刷、組立は ../steering_knuckle/README.md を参照。
